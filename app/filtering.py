@@ -1,0 +1,130 @@
+"""Логика фильтрации, антиспама, дедупликации и расчёта релевантности вакансий."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from app.config import AD_AND_RESUME_JUNK, VACANCY_SIGNALS
+from app.parser_utils import fingerprint_text, post_uid
+
+
+@dataclass
+class FilterParams:
+    use_keywords: bool = True
+    smart_antispam: bool = True
+    deduplicate: bool = True
+    hide_seen: bool = False
+    only_starred: bool = False
+    source_mode: str = "Все"  # "Все" | "Только Каналы" | "Только Чаты"
+    sort_by_score: bool = True
+    plus_raw: str = ""
+    minus_raw: str = ""
+    search_query: str = ""
+    seen_keys: set[str] = field(default_factory=set)
+    starred_keys: set[str] = field(default_factory=set)
+    hidden_keys: set[str] = field(default_factory=set)
+
+
+def calc_fit_score(low_text: str, matched_count: int) -> int:
+    """Начисляет баллы релевантности под профиль Junior + Remote + AI/Python."""
+    score = min(4, matched_count)
+    if any(
+        w in low_text
+        for w in ("без опыта", "стажер", "стажёр", "junior", "джун", "intern", "начинающ")
+    ):
+        score += 4
+    if any(w in low_text for w in ("удален", "удалён", "remote", "из дома")):
+        score += 3
+    if any(
+        w in low_text
+        for w in ("вайбкод", "vibe", "claude code", "cursor", "opencode", "ии-агент", "ai-агент")
+    ):
+        score += 4
+    if any(w in low_text for w in ("python", "питон", "автоматизац", "парсер", "бот")):
+        score += 2
+    if any(
+        w in low_text
+        for w in ("50 000", "60 000", "70 000", "80 000", "50к", "60к", "70к", "80к")
+    ):
+        score += 1
+    return score
+
+
+def is_ad_or_non_vacancy(low_text: str) -> bool:
+    """Возвращает True, если пост похож на рекламу курсов, чужое резюме или обычную новость."""
+    if any(junk in low_text for junk in AD_AND_RESUME_JUNK):
+        return True
+    return not any(sig in low_text for sig in VACANCY_SIGNALS)
+
+
+def split_keywords(raw: str) -> list[str]:
+    """Разбивает многострочную строку ключевых слов по запятым и переносам."""
+    return [w.strip().lower() for w in re.split(r"[,\n]+", raw) if w.strip()]
+
+
+def filter_and_rank_posts(
+    posts: list[dict[str, Any]], params: FilterParams
+) -> list[dict[str, Any]]:
+    """Фильтрует массив постов по параметрам профиля и сортирует результат."""
+    plus_list = split_keywords(params.plus_raw)
+    minus_list = split_keywords(params.minus_raw)
+    query = params.search_query.strip().lower()
+
+    seen_fp: set[str] = set()
+    out: list[dict[str, Any]] = []
+
+    for post in posts:
+        key = post_uid(post)
+        if key in params.hidden_keys and key not in params.starred_keys:
+            continue
+        if params.only_starred and key not in params.starred_keys:
+            continue
+        if params.hide_seen and key in params.seen_keys and key not in params.starred_keys:
+            continue
+
+        p_kind = post.get("kind", "Канал")
+        if params.source_mode == "Только Каналы" and p_kind != "Канал":
+            continue
+        if params.source_mode == "Только Чаты" and p_kind != "Чат":
+            continue
+
+        text = str(post.get("text", ""))
+        low = text.lower()
+
+        if query and query not in low:
+            continue
+
+        if params.smart_antispam and is_ad_or_non_vacancy(low):
+            continue
+
+        matched_tags: list[str] = []
+        if params.use_keywords:
+            if any(m in low for m in minus_list):
+                continue
+            if plus_list:
+                matched_tags = [p for p in plus_list if p in low]
+                if not matched_tags:
+                    continue
+
+        if params.deduplicate:
+            fp = fingerprint_text(text)
+            if fp and fp in seen_fp:
+                continue
+            if fp:
+                seen_fp.add(fp)
+
+        score = calc_fit_score(low, len(matched_tags))
+        item = dict(post)
+        item["_key"] = key
+        item["_score"] = score
+        item["matched"] = ", ".join(matched_tags[:4]) if matched_tags else "все подряд"
+        out.append(item)
+
+    if params.sort_by_score:
+        out.sort(key=lambda x: (x["_score"], x.get("date", "")), reverse=True)
+    else:
+        out.sort(key=lambda x: x.get("date", ""), reverse=True)
+
+    return out

@@ -1,0 +1,28 @@
+# КРИТИЧЕСКИ ВАЖНО: сессии Telegram и ключи API никогда не должны попадать в Git!
+*.session
+*.session-journal
+.env
+.env.*
+!.env.example
+*api_config*.json
+
+# Пользовательские данные, кэш постов и списки источников
+data/*
+!data/.gitkeep
+exports/
+*.csv
+*vacancies*.txt
+*vacancies*.json
+*settings*.json
+job_channels*.json
+job_chats*.json
+hh.txt
+
+# Системные и сборочные файлы Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+*.spec

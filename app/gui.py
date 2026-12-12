@@ -1,0 +1,972 @@
+"""Графический интерфейс Tkinter для TG Vacancy Radar."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import ctypes
+import json
+import logging
+import queue
+import re
+import sys
+import threading
+import tkinter as tk
+import webbrowser
+from datetime import datetime
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
+from typing import Any
+
+from app.config import (
+    BUILTIN_PROFILES,
+    CACHE_FILE,
+    CHANNELS_FILE,
+    CHATS_FILE,
+    DATA_DIR,
+    SETTINGS_FILE,
+    STARTER_CHANNELS,
+    STARTER_CHATS,
+    TGSTAT_IT_URL,
+    load_env_config,
+)
+from app.filtering import FilterParams, filter_and_rank_posts
+from app.parser_utils import clean_source_lines, post_uid
+from app.tg_service import RadarTelegramService, SessionAuthError, SourceTask
+
+logger = logging.getLogger(__name__)
+
+
+def enable_windows_dpi() -> None:
+    """Включает чёткое масштабирование шрифтов на экранах Windows с высоким DPI."""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except (AttributeError, OSError) as exc:
+            logger.debug("DPI awareness недоступен: %s", exc)
+
+
+def enable_ru_hotkeys(root: tk.Tk) -> None:
+    """Обеспечивает работу Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+A на русской раскладке."""
+
+    def _on_ctrl_key(event: tk.Event) -> str | None:
+        if (event.keysym or "").lower() in ("c", "v", "x", "a"):
+            return None
+        w = event.widget
+        if event.keycode == 67:
+            w.event_generate("<<Copy>>")
+            return "break"
+        if event.keycode == 86:
+            w.event_generate("<<Paste>>")
+            return "break"
+        if event.keycode == 88:
+            w.event_generate("<<Cut>>")
+            return "break"
+        if event.keycode == 65:
+            if isinstance(w, tk.Text):
+                w.tag_add("sel", "1.0", "end-1c")
+                return "break"
+            if isinstance(w, (tk.Entry, ttk.Entry)):
+                w.selection_range(0, "end")
+                return "break"
+        return None
+
+    root.bind_all("<Control-KeyPress>", _on_ctrl_key, add="+")
+
+
+class JobRadarApp:
+    """Главное окно приложения TG Vacancy Radar."""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("TG Vacancy Radar v4.1 — Агрегатор вакансий из каналов и чатов")
+        self.root.geometry("1380x860")
+        self.root.minsize(1080, 700)
+
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self.stop_event = threading.Event()
+        self.worker_thread: threading.Thread | None = None
+
+        self.profiles: dict[str, dict[str, Any]] = {
+            k: dict(v) for k, v in BUILTIN_PROFILES.items()
+        }
+        self.active_profile_name: str = next(iter(BUILTIN_PROFILES))
+
+        self.all_posts: list[dict[str, Any]] = []
+        self.filtered_posts: list[dict[str, Any]] = []
+        self.seen_keys: set[str] = set()
+        self.starred_keys: set[str] = set()
+        self.hidden_keys: set[str] = set()
+
+        self._build_ui()
+        self._load_sources()
+        self._load_settings()
+        self._load_cached_posts()
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.after(120, self._poll_queue)
+
+    def _build_ui(self) -> None:
+        main_pane = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
+        main_pane.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+
+        # ==================== ЛЕВАЯ КОЛОНКА (ШАГ 1) ====================
+        left_col = ttk.Frame(main_pane, padding=4)
+        main_pane.add(left_col, weight=1)
+
+        src_nb = ttk.Notebook(left_col)
+        src_nb.pack(fill=tk.BOTH, expand=True)
+
+        tab_ch = ttk.Frame(src_nb, padding=6)
+        src_nb.add(tab_ch, text="📢 Каналы")
+
+        self.ch_lbl = ttk.Label(tab_ch, text="ТГ-каналы (по 1 на строке):")
+        self.ch_lbl.pack(anchor=tk.W)
+        self.channels_txt = scrolledtext.ScrolledText(
+            tab_ch, width=28, height=10, font=("Consolas", 10)
+        )
+        self.channels_txt.pack(fill=tk.BOTH, expand=True, pady=(2, 6))
+
+        ch_cfg = ttk.LabelFrame(tab_ch, text="Настройки для КАНАЛОВ", padding=4)
+        ch_cfg.pack(fill=tk.X)
+        g1 = ttk.Frame(ch_cfg)
+        g1.pack(fill=tk.X)
+        ttk.Label(g1, text="Дней назад:").grid(row=0, column=0, sticky=tk.W, pady=1)
+        self.ch_days_var = tk.StringVar(value="7")
+        ttk.Entry(g1, textvariable=self.ch_days_var, width=6).grid(row=0, column=1, sticky=tk.E)
+
+        ttk.Label(g1, text="Макс. постов:").grid(row=1, column=0, sticky=tk.W, pady=1)
+        self.ch_limit_var = tk.StringVar(value="150")
+        ttk.Entry(g1, textvariable=self.ch_limit_var, width=6).grid(row=1, column=1, sticky=tk.E)
+
+        ttk.Label(g1, text="Мин. символов:").grid(row=2, column=0, sticky=tk.W, pady=1)
+        self.ch_minlen_var = tk.StringVar(value="110")
+        ttk.Entry(g1, textvariable=self.ch_minlen_var, width=6).grid(row=2, column=1, sticky=tk.E)
+        g1.columnconfigure(0, weight=1)
+
+        tab_grp = ttk.Frame(src_nb, padding=6)
+        src_nb.add(tab_grp, text="💬 Чаты")
+
+        self.grp_lbl = ttk.Label(tab_grp, text="ТГ-чаты и группы (по 1 на строке):")
+        self.grp_lbl.pack(anchor=tk.W)
+        self.chats_txt = scrolledtext.ScrolledText(
+            tab_grp, width=28, height=10, font=("Consolas", 10)
+        )
+        self.chats_txt.pack(fill=tk.BOTH, expand=True, pady=(2, 6))
+
+        grp_cfg = ttk.LabelFrame(tab_grp, text="Настройки для ЧАТОВ", padding=4)
+        grp_cfg.pack(fill=tk.X)
+        g2 = ttk.Frame(grp_cfg)
+        g2.pack(fill=tk.X)
+        ttk.Label(g2, text="Дней назад:").grid(row=0, column=0, sticky=tk.W, pady=1)
+        self.grp_days_var = tk.StringVar(value="3")
+        ttk.Entry(g2, textvariable=self.grp_days_var, width=6).grid(row=0, column=1, sticky=tk.E)
+
+        ttk.Label(g2, text="Макс. сообщ.:").grid(row=1, column=0, sticky=tk.W, pady=1)
+        self.grp_limit_var = tk.StringVar(value="400")
+        ttk.Entry(g2, textvariable=self.grp_limit_var, width=6).grid(row=1, column=1, sticky=tk.E)
+
+        ttk.Label(g2, text="Мин. символов:").grid(row=2, column=0, sticky=tk.W, pady=1)
+        self.grp_minlen_var = tk.StringVar(value="140")
+        ttk.Entry(g2, textvariable=self.grp_minlen_var, width=6).grid(row=2, column=1, sticky=tk.E)
+        g2.columnconfigure(0, weight=1)
+
+        self.skip_replies_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            grp_cfg,
+            text="Пропускать короткие ответы (реплаи)",
+            variable=self.skip_replies_var,
+        ).pack(anchor=tk.W, pady=(4, 0))
+
+        act_box = ttk.LabelFrame(left_col, text="Запуск сбора (кэш суммируется)", padding=6)
+        act_box.pack(fill=tk.X, pady=(6, 6))
+
+        util_row = ttk.Frame(act_box)
+        util_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(
+            util_row, text="💾 Сохранить списки", command=self._normalize_and_save_all
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
+        ttk.Button(
+            util_row, text="🌐 TGStat", width=9, command=lambda: webbrowser.open(TGSTAT_IT_URL)
+        ).pack(side=tk.RIGHT)
+
+        self.btn_discover = ttk.Button(
+            act_box,
+            text="🔍 Найти чаты каналов -> во вкладку Чаты",
+            command=self.start_discover_chats,
+        )
+        self.btn_discover.pack(fill=tk.X, pady=(0, 6))
+
+        self.btn_run_ch = ttk.Button(
+            act_box, text="▶ Качать ТОЛЬКО КАНАЛЫ", command=lambda: self.start_fetch("channels")
+        )
+        self.btn_run_ch.pack(fill=tk.X, pady=1)
+
+        self.btn_run_grp = ttk.Button(
+            act_box, text="▶ Качать ТОЛЬКО ЧАТЫ", command=lambda: self.start_fetch("chats")
+        )
+        self.btn_run_grp.pack(fill=tk.X, pady=1)
+
+        run_all_row = ttk.Frame(act_box)
+        run_all_row.pack(fill=tk.X, pady=(2, 0))
+        self.btn_run_both = ttk.Button(
+            run_all_row, text="▶▶ Качать ВСЁ", command=lambda: self.start_fetch("both")
+        )
+        self.btn_run_both.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+
+        self.btn_stop = ttk.Button(
+            run_all_row, text="⏹ Стоп", width=7, command=self.stop_worker, state=tk.DISABLED
+        )
+        self.btn_stop.pack(side=tk.RIGHT)
+
+        ttk.Button(act_box, text="🧹 Очистить весь кэш постов", command=self._clear_cache).pack(
+            fill=tk.X, pady=(5, 0)
+        )
+
+        self.progress = ttk.Progressbar(act_box, mode="determinate")
+        self.progress.pack(fill=tk.X, pady=(6, 2))
+        self.prog_lbl = ttk.Label(act_box, text="Готов к работе", font=("Segoe UI", 8))
+        self.prog_lbl.pack(anchor=tk.W)
+
+        log_box = ttk.LabelFrame(left_col, text="Журнал", padding=4)
+        log_box.pack(fill=tk.BOTH, expand=False)
+        self.log_txt = scrolledtext.ScrolledText(log_box, width=28, height=7, font=("Consolas", 8))
+        self.log_txt.pack(fill=tk.BOTH, expand=True)
+
+        # ==================== ПРАВАЯ КОЛОНКА (ШАГ 2 И ШАГ 3) ====================
+        right_col = ttk.Frame(main_pane, padding=4)
+        main_pane.add(right_col, weight=4)
+
+        flt_box = ttk.LabelFrame(
+            right_col,
+            text="ШАГ 2. Фильтрация и Умный Антишум (мгновенно по скачанному кэшу)",
+            padding=6,
+        )
+        flt_box.pack(fill=tk.X, pady=(0, 6))
+
+        prof_row = ttk.Frame(flt_box)
+        prof_row.pack(fill=tk.X, pady=(0, 5))
+
+        ttk.Label(prof_row, text="Профиль:", width=13).pack(side=tk.LEFT)
+        self.profile_var = tk.StringVar(value=self.active_profile_name)
+        self.profile_cb = ttk.Combobox(
+            prof_row, textvariable=self.profile_var, state="readonly", width=36
+        )
+        self.profile_cb.pack(side=tk.LEFT, padx=(0, 6))
+        self.profile_cb.bind("<<ComboboxSelected>>", self._on_profile_selected)
+
+        ttk.Button(
+            prof_row, text="💾 Сохранить слова", command=self._save_current_to_profile
+        ).pack(side=tk.LEFT, padx=2)
+        ttk.Button(prof_row, text="➕ Новый", command=self._create_new_profile).pack(
+            side=tk.LEFT, padx=2
+        )
+        ttk.Button(prof_row, text="🗑 Удалить", command=self._delete_current_profile).pack(
+            side=tk.LEFT, padx=2
+        )
+        ttk.Button(
+            prof_row, text="↺ Обновить стандартные", command=self._reset_builtin_profiles
+        ).pack(side=tk.RIGHT)
+
+        row_plus = ttk.Frame(flt_box)
+        row_plus.pack(fill=tk.X, pady=2)
+        ttk.Label(row_plus, text="Плюс-слова (+):", width=13).pack(side=tk.LEFT, anchor=tk.N, pady=2)
+        self.plus_txt = scrolledtext.ScrolledText(
+            row_plus, height=2, wrap=tk.WORD, font=("Segoe UI", 9)
+        )
+        self.plus_txt.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        row_minus = ttk.Frame(flt_box)
+        row_minus.pack(fill=tk.X, pady=2)
+        ttk.Label(row_minus, text="Минус-слова (-):", width=13).pack(
+            side=tk.LEFT, anchor=tk.N, pady=2
+        )
+        self.minus_txt = scrolledtext.ScrolledText(
+            row_minus, height=2, wrap=tk.WORD, font=("Segoe UI", 9)
+        )
+        self.minus_txt.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        opt1 = ttk.Frame(flt_box)
+        opt1.pack(fill=tk.X, pady=(4, 2))
+
+        self.use_keywords_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            opt1,
+            text="Учитывать +/- слова",
+            variable=self.use_keywords_var,
+            command=self.apply_filters,
+        ).pack(side=tk.LEFT)
+
+        self.smart_antispam_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            opt1,
+            text="🛡 Антишум (резать новости, рекламу курсов и чужие резюме)",
+            variable=self.smart_antispam_var,
+            command=self.apply_filters,
+        ).pack(side=tk.LEFT, padx=(12, 0))
+
+        self.dedup_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            opt1, text="Без дублей", variable=self.dedup_var, command=self.apply_filters
+        ).pack(side=tk.LEFT, padx=(12, 0))
+
+        self.hide_seen_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            opt1,
+            text="Скрыть прочитанные",
+            variable=self.hide_seen_var,
+            command=self.apply_filters,
+        ).pack(side=tk.LEFT, padx=(12, 0))
+
+        self.only_starred_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            opt1, text="Избранные ⭐", variable=self.only_starred_var, command=self.apply_filters
+        ).pack(side=tk.LEFT, padx=(12, 0))
+
+        opt2 = ttk.Frame(flt_box)
+        opt2.pack(fill=tk.X, pady=(2, 0))
+
+        ttk.Label(opt2, text="Источник:").pack(side=tk.LEFT)
+        self.src_filter_var = tk.StringVar(value="Все")
+        src_cb = ttk.Combobox(
+            opt2,
+            textvariable=self.src_filter_var,
+            values=["Все", "Только Каналы", "Только Чаты"],
+            state="readonly",
+            width=15,
+        )
+        src_cb.pack(side=tk.LEFT, padx=(4, 12))
+        src_cb.bind("<<ComboboxSelected>>", lambda _e: self.apply_filters())
+
+        ttk.Label(opt2, text="Сортировка:").pack(side=tk.LEFT)
+        self.sort_var = tk.StringVar(value="🔥 Сначала подходящие мне")
+        sort_cb = ttk.Combobox(
+            opt2,
+            textvariable=self.sort_var,
+            values=["🔥 Сначала подходящие мне", "🕒 Сначала самые свежие"],
+            state="readonly",
+            width=26,
+        )
+        sort_cb.pack(side=tk.LEFT, padx=(4, 12))
+        sort_cb.bind("<<ComboboxSelected>>", lambda _e: self.apply_filters())
+
+        ttk.Label(opt2, text="Поиск:").pack(side=tk.LEFT)
+        self.search_var = tk.StringVar(value="")
+        e_search = ttk.Entry(opt2, textvariable=self.search_var, width=18)
+        e_search.pack(side=tk.LEFT, padx=4)
+        e_search.bind("<Return>", lambda _e: self.apply_filters())
+
+        ttk.Button(opt2, text="✅ Применить", command=self.apply_filters).pack(side=tk.LEFT, padx=2)
+
+        self.count_lbl = ttk.Label(
+            opt2, text="Найдено: 0 (в кэше: 0)", font=("Segoe UI", 9, "bold")
+        )
+        self.count_lbl.pack(side=tk.RIGHT, padx=4)
+
+        res_box = ttk.LabelFrame(
+            right_col, text="ШАГ 3. Вакансии (Двойной клик = ⭐, Delete = скрыть мусор)", padding=6
+        )
+        res_box.pack(fill=tk.BOTH, expand=True)
+
+        res_pane = ttk.PanedWindow(res_box, orient=tk.VERTICAL)
+        res_pane.pack(fill=tk.BOTH, expand=True)
+
+        tree_frame = ttk.Frame(res_pane)
+        res_pane.add(tree_frame, weight=3)
+
+        cols = ("status", "score", "date", "source", "matched", "preview")
+        self.tree = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="browse")
+        self.tree.heading("status", text="Метка")
+        self.tree.heading("score", text="Балл")
+        self.tree.heading("date", text="Дата (UTC)")
+        self.tree.heading("source", text="Источник")
+        self.tree.heading("matched", text="Ключи")
+        self.tree.heading("preview", text="Краткий текст вакансии")
+
+        self.tree.column("status", width=52, anchor=tk.CENTER, stretch=False)
+        self.tree.column("score", width=52, anchor=tk.CENTER, stretch=False)
+        self.tree.column("date", width=115, stretch=False)
+        self.tree.column("source", width=165, stretch=False)
+        self.tree.column("matched", width=175, stretch=False)
+        self.tree.column("preview", width=430, stretch=True)
+
+        vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.tree.bind("<<TreeviewSelect>>", self._on_select_post)
+        self.tree.bind("<Double-1>", lambda _e: self._toggle_star_selected())
+        self.tree.bind("<Delete>", lambda _e: self._hide_selected_post())
+
+        detail_frame = ttk.Frame(res_pane)
+        res_pane.add(detail_frame, weight=2)
+
+        bar = ttk.Frame(detail_frame)
+        bar.pack(fill=tk.X, pady=(4, 4))
+
+        ttk.Button(bar, text="⭐ Избранное", command=self._toggle_star_selected).pack(
+            side=tk.LEFT, padx=(0, 3)
+        )
+        ttk.Button(bar, text="🗑 Скрыть (Del)", command=self._hide_selected_post).pack(
+            side=tk.LEFT, padx=2
+        )
+        ttk.Button(bar, text="🌐 Открыть в ТГ", command=self._open_current_url).pack(
+            side=tk.LEFT, padx=2
+        )
+        ttk.Button(bar, text="📋 Ссылка", command=self._copy_current_url).pack(side=tk.LEFT, padx=2)
+        ttk.Button(bar, text="✓ Все прочитано", command=self._mark_all_visible_seen).pack(
+            side=tk.LEFT, padx=(6, 2)
+        )
+
+        ttk.Button(bar, text="📊 .CSV", command=self.export_csv).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(bar, text="💾 .TXT", command=self.export_txt_for_ai).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(
+            bar,
+            text="📋 Скопировать ТОП-35 + Промпт для ИИ",
+            command=self.copy_ai_prompt_bundle,
+        ).pack(side=tk.RIGHT, padx=4)
+
+        self.url_var = tk.StringVar(value="")
+        self.detail_txt = scrolledtext.ScrolledText(
+            detail_frame, wrap=tk.WORD, font=("Segoe UI", 10)
+        )
+        self.detail_txt.pack(fill=tk.BOTH, expand=True)
+
+    # --- Работа с виджетами и профилями ---
+    @staticmethod
+    def _set_text_widget(widget: tk.Text, value: str) -> None:
+        widget.delete("1.0", tk.END)
+        widget.insert("1.0", value)
+
+    @staticmethod
+    def _get_text_widget(widget: tk.Text) -> str:
+        return widget.get("1.0", "end-1c").strip()
+
+    def _refresh_profile_combo(self) -> None:
+        names = list(self.profiles.keys())
+        self.profile_cb["values"] = names
+        if self.active_profile_name not in self.profiles and names:
+            self.active_profile_name = names[0]
+        self.profile_var.set(self.active_profile_name)
+
+    def _apply_profile_to_widgets(self, name: str) -> None:
+        prof = self.profiles.get(name)
+        if not prof:
+            return
+        self.active_profile_name = name
+        self.profile_var.set(name)
+        self.use_keywords_var.set(bool(prof.get("use_kw", True)))
+        self._set_text_widget(self.plus_txt, str(prof.get("plus", "")))
+        self._set_text_widget(self.minus_txt, str(prof.get("minus", "")))
+
+    def _on_profile_selected(self, _event: tk.Event) -> None:
+        self._apply_profile_to_widgets(self.profile_var.get())
+        self.apply_filters()
+
+    def _save_current_to_profile(self) -> None:
+        name = self.profile_var.get() or self.active_profile_name
+        self.profiles[name] = {
+            "use_kw": self.use_keywords_var.get(),
+            "plus": self._get_text_widget(self.plus_txt),
+            "minus": self._get_text_widget(self.minus_txt),
+        }
+        self._save_settings()
+        self._log(f"Сохранён профиль «{name}».")
+        self.apply_filters()
+
+    def _create_new_profile(self) -> None:
+        title = simpledialog.askstring(
+            "Новый профиль", "Название нового профиля:", parent=self.root
+        )
+        if not title or not title.strip():
+            return
+        name = title.strip()
+        self.profiles[name] = {
+            "use_kw": self.use_keywords_var.get(),
+            "plus": self._get_text_widget(self.plus_txt),
+            "minus": self._get_text_widget(self.minus_txt),
+        }
+        self.active_profile_name = name
+        self._refresh_profile_combo()
+        self._save_settings()
+
+    def _delete_current_profile(self) -> None:
+        name = self.profile_var.get()
+        if len(self.profiles) <= 1:
+            return
+        if name in self.profiles:
+            del self.profiles[name]
+            self._refresh_profile_combo()
+            self._apply_profile_to_widgets(self.active_profile_name)
+            self._save_settings()
+            self.apply_filters()
+
+    def _reset_builtin_profiles(self) -> None:
+        for k, v in BUILTIN_PROFILES.items():
+            self.profiles[k] = dict(v)
+        self._refresh_profile_combo()
+        self._apply_profile_to_widgets(self.active_profile_name)
+        self._save_settings()
+        self.apply_filters()
+        self._log("Стандартные профили обновлены.")
+
+    # --- Хранение списков и настроек в data/ ---
+    def _normalize_and_save_all(self) -> tuple[list[str], list[str]]:
+        ch_list = clean_source_lines(self._get_text_widget(self.channels_txt))
+        grp_list = clean_source_lines(self._get_text_widget(self.chats_txt))
+
+        self._set_text_widget(self.channels_txt, "\n".join(ch_list))
+        self._set_text_widget(self.chats_txt, "\n".join(grp_list))
+        self.ch_lbl.config(text=f"ТГ-каналы ({len(ch_list)} шт.):")
+        self.grp_lbl.config(text=f"ТГ-чаты и группы ({len(grp_list)} шт.):")
+
+        try:
+            CHANNELS_FILE.write_text(
+                json.dumps(ch_list, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            CHATS_FILE.write_text(
+                json.dumps(grp_list, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError as exc:
+            self._log(f"[Ошибка записи списков]: {exc}")
+        return ch_list, grp_list
+
+    def _load_sources(self) -> None:
+        channels = list(STARTER_CHANNELS)
+        chats = list(STARTER_CHATS)
+        if CHANNELS_FILE.exists():
+            try:
+                loaded = json.loads(CHANNELS_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, list) and loaded:
+                    channels = [str(x) for x in loaded]
+            except (OSError, ValueError) as exc:
+                logger.debug("Не удалось загрузить каналы: %s", exc)
+        if CHATS_FILE.exists():
+            try:
+                loaded = json.loads(CHATS_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, list) and loaded:
+                    chats = [str(x) for x in loaded]
+            except (OSError, ValueError) as exc:
+                logger.debug("Не удалось загрузить чаты: %s", exc)
+
+        self._set_text_widget(self.channels_txt, "\n".join(channels))
+        self._set_text_widget(self.chats_txt, "\n".join(chats))
+        self.ch_lbl.config(text=f"ТГ-каналы ({len(channels)} шт.):")
+        self.grp_lbl.config(text=f"ТГ-чаты и группы ({len(chats)} шт.):")
+
+    def _load_settings(self) -> None:
+        if SETTINGS_FILE.exists():
+            try:
+                s = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                saved_profs = s.get("profiles")
+                if isinstance(saved_profs, dict) and saved_profs:
+                    self.profiles.update(saved_profs)
+                self.active_profile_name = s.get("active_profile", self.active_profile_name)
+                self.ch_days_var.set(str(s.get("ch_days", "7")))
+                self.ch_limit_var.set(str(s.get("ch_limit", "150")))
+                self.ch_minlen_var.set(str(s.get("ch_minlen", "110")))
+                self.grp_days_var.set(str(s.get("grp_days", "3")))
+                self.grp_limit_var.set(str(s.get("grp_limit", "400")))
+                self.grp_minlen_var.set(str(s.get("grp_minlen", "140")))
+                self.skip_replies_var.set(bool(s.get("skip_replies", True)))
+                self.smart_antispam_var.set(bool(s.get("smart_antispam", True)))
+                self.dedup_var.set(bool(s.get("dedup", True)))
+                self.hide_seen_var.set(bool(s.get("hide_seen", False)))
+                self.seen_keys = set(s.get("seen_keys", []))
+                self.starred_keys = set(s.get("starred_keys", []))
+                self.hidden_keys = set(s.get("hidden_keys", []))
+            except (OSError, ValueError) as exc:
+                logger.debug("Не удалось прочитать настройки: %s", exc)
+        self._refresh_profile_combo()
+        self._apply_profile_to_widgets(self.active_profile_name)
+
+    def _save_settings(self) -> None:
+        data = {
+            "profiles": self.profiles,
+            "active_profile": self.active_profile_name,
+            "ch_days": self.ch_days_var.get().strip(),
+            "ch_limit": self.ch_limit_var.get().strip(),
+            "ch_minlen": self.ch_minlen_var.get().strip(),
+            "grp_days": self.grp_days_var.get().strip(),
+            "grp_limit": self.grp_limit_var.get().strip(),
+            "grp_minlen": self.grp_minlen_var.get().strip(),
+            "skip_replies": self.skip_replies_var.get(),
+            "smart_antispam": self.smart_antispam_var.get(),
+            "dedup": self.dedup_var.get(),
+            "hide_seen": self.hide_seen_var.get(),
+            "seen_keys": list(self.seen_keys)[-6000:],
+            "starred_keys": list(self.starred_keys),
+            "hidden_keys": list(self.hidden_keys)[-3000:],
+        }
+        try:
+            SETTINGS_FILE.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError as exc:
+            logger.debug("Ошибка сохранения настроек: %s", exc)
+
+    def _load_cached_posts(self) -> None:
+        if not CACHE_FILE.exists():
+            self._log("Кэш пуст. Запусти скачивание Каналов или Чатов слева.")
+            return
+        try:
+            data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                self.all_posts = data
+                self._log(f"Загружено из кэша: {len(self.all_posts)} сообщ.")
+                self.apply_filters()
+        except (OSError, ValueError) as exc:
+            logger.debug("Ошибка чтения кэша: %s", exc)
+
+    def _merge_into_cache(self, new_posts: list[dict[str, Any]]) -> int:
+        by_key: dict[str, dict[str, Any]] = {post_uid(p): p for p in self.all_posts}
+        before = len(by_key)
+        for p in new_posts:
+            by_key[post_uid(p)] = p
+        merged = list(by_key.values())
+        merged.sort(key=lambda x: str(x.get("date", "")), reverse=True)
+        self.all_posts = merged
+        try:
+            CACHE_FILE.write_text(
+                json.dumps(self.all_posts, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError as exc:
+            self._log(f"[Ошибка кэша]: {exc}")
+        return len(by_key) - before
+
+    def _clear_cache(self) -> None:
+        if not messagebox.askyesno("Очистка кэша", "Очистить все скачанные посты из кэша?"):
+            return
+        self.all_posts = []
+        if CACHE_FILE.exists():
+            try:
+                CACHE_FILE.unlink()
+            except OSError as exc:
+                logger.debug("Не удалось удалить кэш: %s", exc)
+        self.apply_filters()
+        self._log("Кэш очищен.")
+
+    def _on_close(self) -> None:
+        self.stop_event.set()
+        self._normalize_and_save_all()
+        self._save_settings()
+        self.root.destroy()
+
+    def _log(self, msg: str) -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.log_txt.insert(tk.END, f"[{stamp}] {msg}\n")
+        self.log_txt.see(tk.END)
+
+    # --- Фоновые задачи Telethon ---
+    def _poll_queue(self) -> None:
+        try:
+            while True:
+                kind, payload = self.ui_queue.get_nowait()
+                if kind == "log":
+                    self._log(str(payload))
+                elif kind == "progress":
+                    cur, total, text = payload
+                    self.progress["maximum"] = max(1, total)
+                    self.progress["value"] = cur
+                    self.prog_lbl.config(text=text)
+                elif kind == "posts_fetched":
+                    added = self._merge_into_cache(payload)
+                    self.apply_filters()
+                    self._set_busy(False)
+                    self.prog_lbl.config(text=f"Готово! +{added} новых (всего {len(self.all_posts)})")
+                elif kind == "discovered_chats":
+                    new_chats, moved_from_ch = payload
+                    cur_ch = clean_source_lines(self._get_text_widget(self.channels_txt))
+                    cur_grp = clean_source_lines(self._get_text_widget(self.chats_txt))
+                    moved_low = {m.lower() for m in moved_from_ch}
+                    cur_ch = [x for x in cur_ch if x.lower() not in moved_low]
+                    combined_grp = cur_grp + moved_from_ch + new_chats
+                    self._set_text_widget(self.channels_txt, "\n".join(cur_ch))
+                    self._set_text_widget(self.chats_txt, "\n".join(combined_grp))
+                    self._normalize_and_save_all()
+                    self._set_busy(False)
+                    self.prog_lbl.config(text="Чаты обновлены")
+                elif kind == "worker_done":
+                    self._set_busy(False)
+                    self.prog_lbl.config(text="Готов к работе")
+                elif kind == "auth_error":
+                    self._set_busy(False)
+                    messagebox.showwarning("Нужна сессия Telegram", str(payload))
+        except queue.Empty:
+            pass
+        self.root.after(120, self._poll_queue)
+
+    def _set_busy(self, busy: bool) -> None:
+        st = tk.DISABLED if busy else tk.NORMAL
+        self.btn_run_ch.config(state=st)
+        self.btn_run_grp.config(state=st)
+        self.btn_run_both.config(state=st)
+        self.btn_discover.config(state=st)
+        self.btn_stop.config(state=tk.NORMAL if busy else tk.DISABLED)
+
+    def stop_worker(self) -> None:
+        self.stop_event.set()
+        self._log("Останавливаю после текущего источника...")
+
+    def _make_service(self) -> RadarTelegramService:
+        cfg = load_env_config()
+        return RadarTelegramService(
+            cfg=cfg,
+            stop_event=self.stop_event,
+            on_log=lambda m: self.ui_queue.put(("log", m)),
+            on_progress=lambda c, t, tx: self.ui_queue.put(("progress", (c, t, tx))),
+        )
+
+    def start_discover_chats(self) -> None:
+        ch_list, _ = self._normalize_and_save_all()
+        if not ch_list:
+            messagebox.showinfo("Пусто", "Во вкладке Каналы нет источников.")
+            return
+        self.stop_event.clear()
+        self._set_busy(True)
+
+        async def _job() -> None:
+            svc = self._make_service()
+            res = await svc.discover_linked_chats(ch_list)
+            self.ui_queue.put(("discovered_chats", res))
+
+        self.worker_thread = threading.Thread(target=self._run_coro, args=(_job(),), daemon=True)
+        self.worker_thread.start()
+
+    def start_fetch(self, mode: str) -> None:
+        ch_list, grp_list = self._normalize_and_save_all()
+        self._save_settings()
+        try:
+            ch_days = max(1, int(self.ch_days_var.get().strip()))
+            ch_lim = max(10, int(self.ch_limit_var.get().strip()))
+            ch_min = max(0, int(self.ch_minlen_var.get().strip()))
+            grp_days = max(1, int(self.grp_days_var.get().strip()))
+            grp_lim = max(10, int(self.grp_limit_var.get().strip()))
+            grp_min = max(0, int(self.grp_minlen_var.get().strip()))
+        except ValueError:
+            messagebox.showerror("Ошибка", "Дни, лимит и мин. длина должны быть целыми числами.")
+            return
+
+        tasks: list[SourceTask] = []
+        skip_rep = self.skip_replies_var.get()
+        if mode in ("channels", "both"):
+            for src in ch_list:
+                tasks.append(SourceTask(src, "Канал", ch_days, ch_lim, ch_min, False))
+        if mode in ("chats", "both"):
+            for src in grp_list:
+                tasks.append(SourceTask(src, "Чат", grp_days, grp_lim, grp_min, skip_rep))
+
+        if not tasks:
+            messagebox.showinfo("Пустой список", "Нет источников для выбранного режима.")
+            return
+
+        self.stop_event.clear()
+        self._set_busy(True)
+        self.progress["value"] = 0
+
+        async def _job() -> None:
+            svc = self._make_service()
+            fetched = await svc.fetch_sources(tasks)
+            self.ui_queue.put(("posts_fetched", fetched))
+
+        self.worker_thread = threading.Thread(target=self._run_coro, args=(_job(),), daemon=True)
+        self.worker_thread.start()
+
+    def _run_coro(self, coro: Any) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(coro)
+        except SessionAuthError as exc:
+            self.ui_queue.put(("auth_error", str(exc)))
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.ui_queue.put(("log", f"[Сбой]: {type(exc).__name__}: {exc}"))
+            self.ui_queue.put(("worker_done", None))
+        finally:
+            loop.close()
+
+    # --- Фильтрация и отображение ---
+    def _status_badge(self, key: str) -> str:
+        star = "⭐" if key in self.starred_keys else ""
+        seen = "✓" if key in self.seen_keys else "🆕"
+        return f"{star} {seen}".strip()
+
+    def apply_filters(self) -> None:
+        self._save_settings()
+        params = FilterParams(
+            use_keywords=self.use_keywords_var.get(),
+            smart_antispam=self.smart_antispam_var.get(),
+            deduplicate=self.dedup_var.get(),
+            hide_seen=self.hide_seen_var.get(),
+            only_starred=self.only_starred_var.get(),
+            source_mode=self.src_filter_var.get(),
+            sort_by_score=self.sort_var.get().startswith("🔥"),
+            plus_raw=self._get_text_widget(self.plus_txt),
+            minus_raw=self._get_text_widget(self.minus_txt),
+            search_query=self.search_var.get(),
+            seen_keys=self.seen_keys,
+            starred_keys=self.starred_keys,
+            hidden_keys=self.hidden_keys,
+        )
+        self.filtered_posts = filter_and_rank_posts(self.all_posts, params)
+
+        self.tree.delete(*self.tree.get_children())
+        for i, p in enumerate(self.filtered_posts):
+            preview = re.sub(r"\s+", " ", str(p["text"]))[:135]
+            badge = self._status_badge(p["_key"])
+            sc_str = f"🔥 {p['_score']}" if p["_score"] >= 8 else str(p["_score"])
+            src_disp = p["source"] if p.get("kind") == "Канал" else f"💬 {p['source']}"
+            self.tree.insert(
+                "",
+                tk.END,
+                iid=str(i),
+                values=(badge, sc_str, p["date"], src_disp, p["matched"], preview),
+            )
+        self.count_lbl.config(
+            text=f"Найдено: {len(self.filtered_posts)} (в кэше: {len(self.all_posts)})"
+        )
+
+    def _on_select_post(self, _event: tk.Event) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.filtered_posts):
+            post = self.filtered_posts[idx]
+            key = post["_key"]
+            self.seen_keys.add(key)
+            self.tree.set(sel[0], "status", self._status_badge(key))
+
+            self.url_var.set(post.get("url", ""))
+            self.detail_txt.delete("1.0", tk.END)
+            header = (
+                f"Источник: {post['source']} ({post.get('kind', '')}) | "
+                f"Дата: {post['date']} | Балл пользы: {post['_score']}\n"
+                f"Ссылка: {post.get('url', '')}\n" + ("-" * 72) + "\n\n"
+            )
+            self.detail_txt.insert("1.0", header + str(post["text"]))
+
+    def _toggle_star_selected(self) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.filtered_posts):
+            key = self.filtered_posts[idx]["_key"]
+            if key in self.starred_keys:
+                self.starred_keys.remove(key)
+            else:
+                self.starred_keys.add(key)
+            self.tree.set(sel[0], "status", self._status_badge(key))
+            self._save_settings()
+
+    def _hide_selected_post(self) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.filtered_posts):
+            key = self.filtered_posts[idx]["_key"]
+            self.hidden_keys.add(key)
+            self.apply_filters()
+
+    def _mark_all_visible_seen(self) -> None:
+        for p in self.filtered_posts:
+            self.seen_keys.add(p["_key"])
+        self._save_settings()
+        self.apply_filters()
+
+    def _open_current_url(self) -> None:
+        url = self.url_var.get().strip()
+        if url:
+            webbrowser.open(url)
+
+    def _copy_current_url(self) -> None:
+        url = self.url_var.get().strip()
+        if url:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(url)
+
+    # --- Выгрузка результатов ---
+    def copy_ai_prompt_bundle(self) -> None:
+        if not self.filtered_posts:
+            messagebox.showinfo("Пусто", "В текущей выборке нет вакансий.")
+            return
+        top_chunk = self.filtered_posts[:35]
+        prompt_lines = [
+            "Проанализируй эту подборку вакансий из Telegram строго под мой профиль:",
+            "- 20 лет, диплом ИТ-колледжа, нужна ТОЛЬКО 100% удалёнка, ЗП от 45-50к на руки.",
+            "- Коммерческого опыта нет, работаю в формате вайбкодинга (Python + ИИ-агенты в VS Code, API LLM, парсинг, JSON, логи, базовый Linux, Windows).",
+            "- Отсей: скрытых Middle/Senior, офис/гибрид в других городах, холодные звонки, инфобизнес и оплату подписок за свой счёт.",
+            "- Выпиши ТОЛЬКО реально посильные вакансии, объясни почему подходят и дай короткий живой текст отклика.",
+            "=" * 72,
+        ]
+        for i, p in enumerate(top_chunk, 1):
+            prompt_lines.append(
+                f"\n### [{i}] Балл:{p['_score']} | {p['source']} ({p.get('kind')}) | {p['date']} | {p.get('url', '')}\n{p['text']}"
+            )
+        bundle = "\n".join(prompt_lines)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(bundle)
+        self._log(f"Скопировано ТОП-{len(top_chunk)} вакансий с промптом для ИИ!")
+        messagebox.showinfo(
+            "Скопировано в буфер",
+            f"ТОП-{len(top_chunk)} вакансий + готовый промпт скопированы!\n"
+            "Теперь просто нажми Ctrl+V в чат с ИИ.",
+        )
+
+    def export_txt_for_ai(self) -> None:
+        if not self.filtered_posts:
+            messagebox.showinfo("Нет данных", "В выборке пусто.")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Сохранить в TXT",
+            defaultextension=".txt",
+            initialfile=f"tg_vacancies_{datetime.now().strftime('%m-%d')}.txt",
+            filetypes=[("Text files", "*.txt")],
+        )
+        if not path:
+            return
+        lines = [
+            f"Профиль: {self.active_profile_name} | Найдено: {len(self.filtered_posts)}",
+            "=" * 72,
+        ]
+        for i, p in enumerate(self.filtered_posts, 1):
+            lines.append(
+                f"\n### [{i}] Балл:{p['_score']} | {p['source']} | {p['date']} | {p.get('url', '')}\n{p['text']}\n"
+            )
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+        self._log(f"Сохранено в TXT: {len(self.filtered_posts)} шт.")
+
+    def export_csv(self) -> None:
+        if not self.filtered_posts:
+            return
+        path = filedialog.asksaveasfilename(
+            title="Сохранить в CSV",
+            defaultextension=".csv",
+            initialfile=f"tg_vacancies_{datetime.now().strftime('%m-%d')}.csv",
+            filetypes=[("CSV files", "*.csv")],
+        )
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";")
+            w.writerow(["Избранное", "Балл", "Дата", "Тип", "Источник", "Ключи", "Ссылка", "Текст"])
+            for p in self.filtered_posts:
+                clean = re.sub(r"[\r\n]+", " ", str(p["text"]))
+                star = "Да" if p["_key"] in self.starred_keys else ""
+                w.writerow(
+                    [
+                        star,
+                        p["_score"],
+                        p["date"],
+                        p.get("kind", ""),
+                        p["source"],
+                        p["matched"],
+                        p.get("url", ""),
+                        clean,
+                    ]
+                )
+        self._log(f"Сохранено в CSV: {len(self.filtered_posts)} шт.")
