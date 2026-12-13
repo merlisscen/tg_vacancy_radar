@@ -21,6 +21,8 @@ SETTINGS_FILE = DATA_DIR / "radar_settings.json"
 CACHE_FILE = DATA_DIR / "vacancies_cache.json"
 AI_PROMPT_FILE = DATA_DIR / "ai_prompt.txt"
 
+ENTITY_CACHE_FILE = DATA_DIR / "entity_cache.json"
+
 TGSTAT_IT_URL = "https://tgstat.ru/career"
 
 DEFAULT_API_ID = 2040
@@ -136,7 +138,7 @@ BUILTIN_PROFILES: dict[str, dict[str, Any]] = {
             "только офис, формат работы: офис, onsite, холодн, крипта, казино, арбитраж"
         ),
     },
-    "3. Чат-поддержка / Саппорт (Страховка)": {
+    "3. Чат-поддержка / Саппорт": {
         "use_kw": True,
         "plus": (
             "поддержк, саппорт, support, оператор чата, в чатах, без звонков, "

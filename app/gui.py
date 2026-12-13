@@ -14,8 +14,10 @@ import threading
 import tkinter as tk
 import webbrowser
 from datetime import datetime
-from tkinter import messagebox, scrolledtext, simpledialog, ttk
+from pathlib import Path
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 from typing import Any
+from urllib.parse import urlencode
 
 from app.config import (
     AI_PROMPT_FILE,
@@ -33,7 +35,7 @@ from app.config import (
 )
 from app.export_utils import build_export_path
 from app.filtering import FilterParams, filter_and_rank_posts
-from app.parser_utils import clean_source_lines, post_uid
+from app.parser_utils import clean_source_lines, parse_exported_txt_posts, post_uid
 from app.tg_service import RadarTelegramService, SessionAuthError, SourceTask
 
 logger = logging.getLogger(__name__)
@@ -76,12 +78,302 @@ def enable_ru_hotkeys(root: tk.Tk) -> None:
     root.bind_all("<Control-KeyPress>", _on_ctrl_key, add="+")
 
 
+HH_DEFAULT_QUERIES: list[tuple[str, str]] = [
+    (
+        "Вайбкодинг и ИИ-агенты (Claude Code / Cursor)",
+        ('("Claude Code" OR Cursor OR вайбкод* OR vibecod* OR Windsurf OR OpenCode) '
+        'NOT NAME:(продаж* OR менеджер OR маркетолог OR дизайнер OR SMM OR копирайтер '
+        'OR ассистент OR помощник OR руководитель OR директор OR РОП OR бухгалтер '
+        'OR рекрутер OR SEO OR Senior OR Lead OR Middle)'),
+    ),
+    (
+        "AI-разработчики, автоматизаторы и интеграторы",
+        ('NAME:(вайбкод* OR "AI-разработчик" OR "ИИ-разработчик" OR "AI-специалист" '
+        'OR "ИИ-специалист" OR "AI-инженер" OR "ИИ-инженер" OR "AI-автоматизатор" '
+        'OR "ИИ-автоматизатор" OR автоматизац* OR интеграц* OR внедрен*) '
+        'AND (Python OR API OR LLM OR Claude OR ChatGPT OR нейросети) '
+        'NOT NAME:(продаж* OR менеджер OR маркетолог OR тестировщик OR QA OR аналитик '
+        'OR ассистент OR помощник OR руководитель OR директор OR Senior OR Lead OR Middle)'),
+    ),
+    (
+        "ИИ-агенты, шлюзы и MCP на Python",
+        ('("ИИ-агенты" OR "AI-агенты" OR "AI агенты" OR "ИИ агенты" OR MCP) '
+        'AND Python NOT (PyTorch OR TensorFlow OR "Computer Vision") '
+        'NOT NAME:(Senior OR Lead OR Middle OR руководитель OR директор OR аналитик '
+        'OR менеджер OR ассистент)'),
+    ),
+    (
+        "Автоматизация рутины, таблиц и ботов",
+        ('(автоматизация OR "внутренних сервисов" OR "внутренние инструменты") '
+        'AND ("Google Sheets" OR "Google Таблицы" OR "Apps Script" OR n8n OR Make OR Telegram) '
+        'AND (Python OR AI OR ИИ OR нейросети OR ChatGPT OR Claude) '
+        'NOT NAME:(маркетолог OR продаж* OR таргетолог OR SMM OR закупщик OR логист '
+        'OR бухгалтер OR руководитель OR директор OR ассистент OR помощник OR Senior OR Middle)'),
+    ),
+    (
+        "Junior Python, стажёры, парсеры и боты",
+        ('NAME:(Python OR разработчик OR программист OR стажер OR стажёр OR junior OR младший) '
+        'AND (ChatGPT OR Claude OR LLM OR нейросети OR парсер* OR парсинг '
+        'OR "Telegram-бот" OR "телеграм-бот") '
+        'NOT NAME:(Senior OR Lead OR Middle OR тимлид OR архитектор OR преподаватель '
+        'OR автор OR ассистент OR помощник OR менеджер OR маркетолог OR SEO OR дизайнер '
+        'OR байер OR скаут OR 1С OR C# OR Java OR Flutter)'),
+    ),
+    (
+        "Junior QA / автотесты с Python и ИИ",
+        ('NAME:(QA OR тестировщик OR SDET OR "инженер по качеству" OR автотест*) '
+        'AND (Python OR AI OR ИИ OR LLM) '
+        'AND (Junior OR стажер OR стажёр OR младший OR "без опыта") '
+        'NOT NAME:(Senior OR Lead OR Middle)'),
+    ),
+    (
+        "Чат-поддержка в IT без холодных звонков",
+        ('NAME:(поддержк* OR саппорт OR support) '
+        'AND ("чат" OR "чатах" OR "без звонков" OR "текстов*" OR ИИ OR AI OR вайбкод*) '
+        'NOT ("холодные звонки" OR "исходящие звонки" OR "продажи по телефону") '
+        'NOT NAME:(продаж* OR руководитель OR Senior)'),
+    ),
+]
+
+
+def build_hh_search_url(
+    query: str,
+    *,
+    remote_only: bool = True,
+    junior_exp: bool = True,
+    sort_by_date: bool = True,
+    area_code: str = "",
+) -> str:
+    """Формирует URL поиска hh.ru с нужными параметрами фильтров."""
+    params: list[tuple[str, str]] = [
+        ("text", query),
+        ("ored_clusters", "true"),
+    ]
+    if area_code:
+        params.append(("area", area_code))
+    if remote_only:
+        params.append(("work_format", "REMOTE"))
+    if junior_exp:
+        params.append(("experience", "noExperience"))
+        params.append(("experience", "between1And3"))
+    if sort_by_date:
+        params.append(("order_by", "publication_time"))
+    return f"https://hh.ru/search/vacancy?{urlencode(params)}"
+
+
+class HHSearchDialog(tk.Toplevel):
+    """Окно быстрого поиска по hh.ru с 7 готовыми запросами и автофильтрами."""
+
+    def __init__(self, parent: tk.Tk) -> None:
+        super().__init__(parent)
+        self.title("HH.ru Поиск — Автофильтры и готовые запросы")
+        self.geometry("940x650")
+        self.minsize(780, 520)
+        self.transient(parent)
+
+        self.checked: list[bool] = [True] * len(HH_DEFAULT_QUERIES)
+        self.queue_pos: int = 0
+
+        self.var_remote = tk.BooleanVar(value=True)
+        self.var_exp = tk.BooleanVar(value=True)
+        self.var_sort = tk.BooleanVar(value=True)
+        self.var_area = tk.StringVar(value="Пусто (без area — все регионы)")
+
+        self._build_ui()
+        self._refresh_preview()
+
+    def _area_code(self) -> str:
+        return "113" if "113" in self.var_area.get() else ""
+
+    def _build_url_for(self, query: str) -> str:
+        return build_hh_search_url(
+            query,
+            remote_only=self.var_remote.get(),
+            junior_exp=self.var_exp.get(),
+            sort_by_date=self.var_sort.get(),
+            area_code=self._area_code(),
+        )
+
+    def _build_ui(self) -> None:
+        wrap = ttk.Frame(self, padding=10)
+        wrap.pack(fill=tk.BOTH, expand=True)
+
+        info = ttk.LabelFrame(wrap, text="Чек-лист фильтров и проверки компании на hh.ru", padding=8)
+        info.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(
+            info,
+            text=(
+                "• В ссылках ниже уже настроены: Удалённо, опыт «Нет опыта» + «1–3 года», "
+                "сортировка «По дате», галочки «Искать только» и «Слова-исключения» сняты.\n"
+                "• На странице вакансии проверяйте: галочку проверки компании на hh, "
+                "рейтинг (не 1.0–2.0) и отсутствие оплаты подписок за свой счёт.\n"
+                "• Если hh.ru по кукам всё равно подставит ваш город — выберите справа «Россия (area=113)»."
+            ),
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W)
+
+        flt = ttk.Frame(wrap)
+        flt.pack(fill=tk.X, pady=(0, 8))
+        ttk.Checkbutton(
+            flt, text="Только удалённо", variable=self.var_remote, command=self._refresh_preview
+        ).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Checkbutton(
+            flt, text="Опыт: Нет опыта + 1–3 года", variable=self.var_exp, command=self._refresh_preview
+        ).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Checkbutton(
+            flt, text="Сортировка: По дате", variable=self.var_sort, command=self._refresh_preview
+        ).pack(side=tk.LEFT, padx=(0, 12))
+
+        ttk.Label(flt, text="Регион:").pack(side=tk.LEFT)
+        cb_area = ttk.Combobox(
+            flt,
+            textvariable=self.var_area,
+            values=["Пусто (без area — все регионы)", "Россия целиком (area=113)"],
+            state="readonly",
+            width=30,
+        )
+        cb_area.pack(side=tk.LEFT, padx=(4, 0))
+        cb_area.bind("<<ComboboxSelected>>", lambda _e: self._refresh_preview())
+
+        tree_frame = ttk.Frame(wrap)
+        tree_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        cols = ("use", "num", "title", "query")
+        self.tree = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="browse")
+        self.tree.heading("use", text="✓")
+        self.tree.heading("num", text="#")
+        self.tree.heading("title", text="Направление поиска")
+        self.tree.heading("query", text="Поисковый запрос")
+        self.tree.column("use", width=36, anchor=tk.CENTER, stretch=False)
+        self.tree.column("num", width=34, anchor=tk.CENTER, stretch=False)
+        self.tree.column("title", width=290, stretch=False)
+        self.tree.column("query", width=520, stretch=True)
+
+        sb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        for idx, (title, q) in enumerate(HH_DEFAULT_QUERIES):
+            self.tree.insert("", tk.END, iid=str(idx), values=("☑", idx + 1, title, q))
+        self.tree.selection_set("0")
+        self.tree.focus("0")
+
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._refresh_preview())
+        self.tree.bind("<Double-1>", lambda _e: self._open_selected())
+        self.tree.bind("<space>", self._toggle_space)
+        self.tree.bind("<Button-1>", self._on_tree_click)
+
+        ttk.Label(wrap, text="Формула и итоговая ссылка выбранного запроса:").pack(anchor=tk.W)
+        self.preview_txt = scrolledtext.ScrolledText(
+            wrap, height=5, font=("Consolas", 9), wrap=tk.WORD
+        )
+        self.preview_txt.pack(fill=tk.X, pady=(2, 8))
+
+        btns = ttk.Frame(wrap)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="🌐 Открыть выбранный", command=self._open_selected).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        self.btn_next = ttk.Button(
+            btns,
+            text=f"➡ Открыть следующий (1/{len(HH_DEFAULT_QUERIES)})",
+            command=self._open_next,
+        )
+        self.btn_next.pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            btns,
+            text="🚀 Открыть все отмеченные",
+            command=self._open_all_checked,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Button(btns, text="Закрыть", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="🔗 Копировать URL", command=self._copy_url).pack(
+            side=tk.RIGHT, padx=(0, 6)
+        )
+        ttk.Button(btns, text="📋 Копировать формулу", command=self._copy_query).pack(
+            side=tk.RIGHT, padx=(0, 6)
+        )
+
+    def _selected_idx(self) -> int:
+        sel = self.tree.selection()
+        return int(sel[0]) if sel else 0
+
+    def _on_tree_click(self, event: tk.Event) -> None:
+        if self.tree.identify_column(event.x) == "#1":
+            iid = self.tree.identify_row(event.y)
+            if iid:
+                self._toggle_idx(int(iid))
+
+    def _toggle_space(self, _event: tk.Event) -> str:
+        self._toggle_idx(self._selected_idx())
+        return "break"
+
+    def _toggle_idx(self, idx: int) -> None:
+        self.checked[idx] = not self.checked[idx]
+        title, q = HH_DEFAULT_QUERIES[idx]
+        mark = "☑" if self.checked[idx] else "☐"
+        self.tree.item(str(idx), values=(mark, idx + 1, title, q))
+
+    def _refresh_preview(self) -> None:
+        idx = self._selected_idx()
+        title, q = HH_DEFAULT_QUERIES[idx]
+        url = self._build_url_for(q)
+        self.preview_txt.configure(state=tk.NORMAL)
+        self.preview_txt.delete("1.0", tk.END)
+        self.preview_txt.insert("1.0", f"[{idx + 1}] {title}\nЗапрос: {q}\nURL: {url}")
+        self.preview_txt.configure(state=tk.DISABLED)
+
+    def _open_selected(self) -> None:
+        idx = self._selected_idx()
+        _, q = HH_DEFAULT_QUERIES[idx]
+        webbrowser.open_new_tab(self._build_url_for(q))
+
+    def _open_next(self) -> None:
+        enabled = [i for i, flag in enumerate(self.checked) if flag]
+        if not enabled:
+            enabled = list(range(len(HH_DEFAULT_QUERIES)))
+        pos = self.queue_pos % len(enabled)
+        idx = enabled[pos]
+        self.tree.selection_set(str(idx))
+        self.tree.focus(str(idx))
+        self.tree.see(str(idx))
+        self._refresh_preview()
+        _, q = HH_DEFAULT_QUERIES[idx]
+        webbrowser.open_new_tab(self._build_url_for(q))
+
+        self.queue_pos = (pos + 1) % len(enabled)
+        next_num = enabled[self.queue_pos] + 1
+        self.btn_next.config(text=f"➡ Открыть следующий ({next_num}/{len(HH_DEFAULT_QUERIES)})")
+
+    def _open_all_checked(self) -> None:
+        urls = [
+            self._build_url_for(HH_DEFAULT_QUERIES[i][1])
+            for i, flag in enumerate(self.checked)
+            if flag
+        ]
+        if not urls:
+            messagebox.showinfo("Нет выбранных", "Отметьте хотя бы один запрос галочкой ☑.", parent=self)
+            return
+        for i, url in enumerate(urls):
+            self.after(i * 350, lambda u=url: webbrowser.open_new_tab(u))
+
+    def _copy_query(self) -> None:
+        idx = self._selected_idx()
+        self.clipboard_clear()
+        self.clipboard_append(HH_DEFAULT_QUERIES[idx][1])
+
+    def _copy_url(self) -> None:
+        idx = self._selected_idx()
+        self.clipboard_clear()
+        self.clipboard_append(self._build_url_for(HH_DEFAULT_QUERIES[idx][1]))
+
+
 class JobRadarApp:
     """Главное окно приложения TG Vacancy Radar."""
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("TG Vacancy Radar v4.1 — Агрегатор вакансий из каналов и чатов")
+        self.root.title("TG Vacancy Radar v4.5 — Агрегатор вакансий из каналов и чатов")
         self.root.geometry("1380x860")
         self.root.minsize(1080, 700)
 
@@ -222,9 +514,20 @@ class JobRadarApp:
         )
         self.btn_stop.pack(side=tk.RIGHT)
 
-        ttk.Button(act_box, text="🧹 Очистить весь кэш постов", command=self._clear_cache).pack(
-            fill=tk.X, pady=(5, 0)
+        cache_row = ttk.Frame(act_box)
+        cache_row.pack(fill=tk.X, pady=(5, 0))
+        ttk.Button(
+            cache_row, text="📂 Импорт .TXT/.JSON", command=self.import_posts_from_file
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+        ttk.Button(cache_row, text="🧹 Очистить кэш", command=self._clear_cache).pack(
+            side=tk.RIGHT, fill=tk.X, expand=True
         )
+
+        ttk.Button(
+            act_box,
+            text="🔎 HH.ru Поиск (автофильтры + 7 запросов)",
+            command=self.open_hh_search,
+        ).pack(fill=tk.X, pady=(5, 0))
 
         self.progress = ttk.Progressbar(act_box, mode="determinate")
         self.progress.pack(fill=tk.X, pady=(6, 2))
@@ -650,6 +953,57 @@ class JobRadarApp:
         self.apply_filters()
         self._log("Кэш очищен.")
 
+    def import_posts_from_file(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Импорт вакансий из .TXT или .JSON",
+            filetypes=[
+                ("Экспорт / Кэш вакансий", "*.txt *.json"),
+                ("Текстовые файлы", "*.txt"),
+                ("JSON файлы", "*.json"),
+                ("Все файлы", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        try:
+            content = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+        except OSError as exc:
+            messagebox.showerror("Ошибка чтения", f"Не удалось открыть файл:\n{exc}")
+            return
+
+        imported: list[dict[str, Any]] = []
+        if path.lower().endswith(".json"):
+            try:
+                loaded = json.loads(content)
+                if isinstance(loaded, list):
+                    imported = [p for p in loaded if isinstance(p, dict) and p.get("text")]
+            except ValueError as exc:
+                messagebox.showerror("Ошибка JSON", f"Некорректный JSON:\n{exc}")
+                return
+        else:
+            imported = parse_exported_txt_posts(content)
+
+        if not imported:
+            messagebox.showwarning(
+                "Вакансии не найдены",
+                "Не удалось распознать вакансии в выбранном файле.\n"
+                "Поддерживаются .txt файлы, сохранённые через «💾 .TXT», и JSON-кэш vacancies_cache.json.",
+            )
+            return
+
+        added = self._merge_into_cache(imported)
+        self.apply_filters()
+        self._log(f"Импорт из {Path(path).name}: загружено {len(imported)}, новых в кэше +{added}.")
+        messagebox.showinfo(
+            "Импорт завершён",
+            f"Прочитано вакансий из файла: {len(imported)}\n"
+            f"Добавлено новых в кэш: {added}\n"
+            f"Всего в кэше: {len(self.all_posts)}",
+        )
+
+    def open_hh_search(self) -> None:
+        HHSearchDialog(self.root)
+
     def _on_close(self) -> None:
         self.stop_event.set()
         self._normalize_and_save_all()
@@ -696,6 +1050,8 @@ class JobRadarApp:
                 elif kind == "auth_error":
                     self._set_busy(False)
                     messagebox.showwarning("Нужна сессия Telegram", str(payload))
+                elif kind == "flood_wait":
+                    messagebox.showwarning("Ограничение Telegram (FloodWait)", str(payload))
         except queue.Empty:
             pass
         self.root.after(120, self._poll_queue)
@@ -733,6 +1089,8 @@ class JobRadarApp:
             svc = self._make_service()
             res = await svc.discover_linked_chats(ch_list)
             self.ui_queue.put(("discovered_chats", res))
+            if svc.last_flood_wait:
+                self.ui_queue.put(("flood_wait", svc.last_flood_wait))
 
         self.worker_thread = threading.Thread(target=self._run_coro, args=(_job(),), daemon=True)
         self.worker_thread.start()
@@ -772,6 +1130,8 @@ class JobRadarApp:
             svc = self._make_service()
             fetched = await svc.fetch_sources(tasks)
             self.ui_queue.put(("posts_fetched", fetched))
+            if svc.last_flood_wait:
+                self.ui_queue.put(("flood_wait", svc.last_flood_wait))
 
         self.worker_thread = threading.Thread(target=self._run_coro, args=(_job(),), daemon=True)
         self.worker_thread.start()

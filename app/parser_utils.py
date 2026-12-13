@@ -113,3 +113,51 @@ def fingerprint_text(text: str) -> str:
 def post_uid(post: dict[str, Any]) -> str:
     """Возвращает уникальный идентификатор поста для кэша и меток."""
     return str(post.get("url") or fingerprint_text(str(post.get("text", ""))))
+
+
+_EXPORT_HEADER_RE = re.compile(
+    r"^###\s*\[\d+\]\s*Балл:\s*\d+\s*\|\s*(.+)$",
+    re.MULTILINE,
+)
+
+
+def parse_exported_txt_posts(raw_text: str) -> list[dict[str, Any]]:
+    """Импортирует посты обратно из .txt файла, выгруженного приложением."""
+    matches = list(_EXPORT_HEADER_RE.finditer(raw_text))
+    if not matches:
+        return []
+
+    posts: list[dict[str, Any]] = []
+    for idx, m in enumerate(matches):
+        body_start = m.end()
+        body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_text)
+        text = raw_text[body_start:body_end].strip()
+        if not text:
+            continue
+
+        parts = [p.strip() for p in m.group(1).split("|")]
+        source_raw = parts[0] if len(parts) >= 1 else "@imported"
+        date_str = parts[1] if len(parts) >= 2 else ""
+        url = parts[2] if len(parts) >= 3 else ""
+
+        kind = "Канал"
+        m_kind = re.match(r"^(.*?)\s*\((Канал|Чат)\)\s*$", source_raw)
+        if m_kind:
+            source = m_kind.group(1).strip()
+            kind = m_kind.group(2)
+        else:
+            cleaned = source_raw.removeprefix("💬").strip()
+            source = cleaned or "@imported"
+            if source_raw.startswith("💬") or "chat" in source.lower():
+                kind = "Чат"
+
+        posts.append(
+            {
+                "date": date_str,
+                "source": source,
+                "kind": kind,
+                "url": url,
+                "text": text,
+            }
+        )
+    return posts
