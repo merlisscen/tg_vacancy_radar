@@ -18,6 +18,7 @@ from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 from typing import Any
 
 from app.config import (
+    AI_PROMPT_FILE,
     BUILTIN_PROFILES,
     CACHE_FILE,
     CHANNELS_FILE,
@@ -889,19 +890,28 @@ class JobRadarApp:
             self.root.clipboard_append(url)
 
     # --- Выгрузка результатов ---
+    def _load_ai_prompt_header(self) -> list[str]:
+        if AI_PROMPT_FILE.exists():
+            try:
+                custom = AI_PROMPT_FILE.read_text(encoding="utf-8").strip()
+                if custom:
+                    return [*custom.splitlines(), "=" * 72]
+            except OSError as exc:
+                logger.debug("Не удалось прочитать %s: %s", AI_PROMPT_FILE, exc)
+        return [
+            "Проанализируй эту подборку вакансий из Telegram под мой профиль:",
+            "- Формат: только удалённая работа (Junior / стажёр / Python / AI-автоматизация).",
+            "- Отсей: скрытых Middle/Senior, офис/гибрид, холодные звонки, инфобизнес и рекламный мусор.",
+            "- Выпиши только реально подходящие вакансии, объясни почему подходят и предложи короткий живой отклик.",
+            "=" * 72,
+        ]
+
     def copy_ai_prompt_bundle(self) -> None:
         if not self.filtered_posts:
             messagebox.showinfo("Пусто", "В текущей выборке нет вакансий.")
             return
         top_chunk = self.filtered_posts[:35]
-        prompt_lines = [
-            "Проанализируй эту подборку вакансий из Telegram строго под мой профиль:",
-            "- 20 лет, диплом ИТ-колледжа, нужна ТОЛЬКО 100% удалёнка, ЗП от 45-50к на руки.",
-            "- Коммерческого опыта нет, работаю в формате вайбкодинга (Python + ИИ-агенты в VS Code, API LLM, парсинг, JSON, логи, базовый Linux, Windows).",
-            "- Отсей: скрытых Middle/Senior, офис/гибрид в других городах, холодные звонки, инфобизнес и оплату подписок за свой счёт.",
-            "- Выпиши ТОЛЬКО реально посильные вакансии, объясни почему подходят и дай короткий живой текст отклика.",
-            "=" * 72,
-        ]
+        prompt_lines = self._load_ai_prompt_header()
         for i, p in enumerate(top_chunk, 1):
             prompt_lines.append(
                 f"\n### [{i}] Балл:{p['_score']} | {p['source']} ({p.get('kind')}) | {p['date']} | {p.get('url', '')}\n{p['text']}"

@@ -18,6 +18,7 @@ CHANNELS_FILE = DATA_DIR / "job_channels.json"
 CHATS_FILE = DATA_DIR / "job_chats.json"
 SETTINGS_FILE = DATA_DIR / "radar_settings.json"
 CACHE_FILE = DATA_DIR / "vacancies_cache.json"
+AI_PROMPT_FILE = DATA_DIR / "ai_prompt.txt"
 
 TGSTAT_IT_URL = "https://tgstat.ru/career"
 

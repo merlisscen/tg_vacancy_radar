@@ -59,6 +59,33 @@ def is_ad_or_non_vacancy(low_text: str) -> bool:
     return not any(sig in low_text for sig in VACANCY_SIGNALS)
 
 
+_WHOLE_WORD_KEYWORDS = frozenset({
+    "ios",
+    "make",
+    "rag",
+    "mcp",
+    "qa",
+    "hr",
+    "js",
+    "ts",
+    "go",
+    "1c",
+    "1с",
+})
+_WORD_BOUND_RE_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def _kw_matches(kw: str, low_text: str) -> bool:
+    """Проверяет ключевое слово; для коротких неоднозначных слов требует границы слова."""
+    if kw in _WHOLE_WORD_KEYWORDS:
+        pat = _WORD_BOUND_RE_CACHE.get(kw)
+        if pat is None:
+            pat = re.compile(rf"(?<![a-zа-яё0-9]){re.escape(kw)}(?![a-zа-яё0-9])")
+            _WORD_BOUND_RE_CACHE[kw] = pat
+        return pat.search(low_text) is not None
+    return kw in low_text
+
+
 def split_keywords(raw: str) -> list[str]:
     """Разбивает многострочную строку ключевых слов по запятым и переносам."""
     return [w.strip().lower() for w in re.split(r"[,\n]+", raw) if w.strip()]
@@ -101,10 +128,10 @@ def filter_and_rank_posts(
 
         matched_tags: list[str] = []
         if params.use_keywords:
-            if any(m in low for m in minus_list):
+            if any(_kw_matches(m, low) for m in minus_list):
                 continue
             if plus_list:
-                matched_tags = [p for p in plus_list if p in low]
+                matched_tags = [p for p in plus_list if _kw_matches(p, low)]
                 if not matched_tags:
                     continue
 
