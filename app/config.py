@@ -239,3 +239,30 @@ def configure_logging(level_name: str = "INFO") -> None:
         level=level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+
+
+def normalize_hh_custom_queries(raw: object, *, limit: int = 100) -> list[dict[str, str]]:
+    """Приводит сохранённые пользовательские запросы hh.ru к безопасному списку."""
+    if not isinstance(raw, list):
+        return []
+
+    queries: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if len(queries) >= limit:
+            break
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title")
+        query = item.get("query")
+        title = title.strip() if isinstance(title, str) else ""
+        query = query.strip() if isinstance(query, str) else ""
+        if not query or query in seen:
+            continue
+        if not title:
+            title = f"Мой запрос {len(queries) + 1}"
+        if len(title) > 120:
+            title = title[:117] + "..."
+        queries.append({"title": title, "query": query})
+        seen.add(query)
+    return queries

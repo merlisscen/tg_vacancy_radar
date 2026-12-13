@@ -13,6 +13,7 @@ import sys
 import threading
 import tkinter as tk
 import webbrowser
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
@@ -32,6 +33,7 @@ from app.config import (
     STARTER_CHATS,
     TGSTAT_IT_URL,
     load_env_config,
+    normalize_hh_custom_queries,
 )
 from app.export_utils import build_export_path
 from app.filtering import FilterParams, filter_and_rank_posts
@@ -161,17 +163,90 @@ def build_hh_search_url(
     return f"https://hh.ru/search/vacancy?{urlencode(params)}"
 
 
-class HHSearchDialog(tk.Toplevel):
-    """Окно быстрого поиска по hh.ru с 7 готовыми запросами и автофильтрами."""
+class HHQueryEditDialog(tk.Toplevel):
+    """Диалог создания или редактирования пользовательского запроса hh.ru."""
 
-    def __init__(self, parent: tk.Tk) -> None:
+    def __init__(self, parent: tk.Misc, *, title: str = "", query: str = "") -> None:
         super().__init__(parent)
-        self.title("HH.ru Поиск — Автофильтры и готовые запросы")
-        self.geometry("940x650")
-        self.minsize(780, 520)
+        self.title("Свой запрос hh.ru")
+        self.geometry("680x420")
+        self.minsize(560, 340)
+        self.transient(parent)
+        self.result: tuple[str, str] | None = None
+
+        wrap = ttk.Frame(self, padding=10)
+        wrap.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(wrap, text="Название запроса:").pack(anchor=tk.W)
+        self.title_var = tk.StringVar(value=title)
+        title_entry = ttk.Entry(wrap, textvariable=self.title_var)
+        title_entry.pack(fill=tk.X, pady=(2, 8))
+
+        ttk.Label(wrap, text="Текст запроса для hh.ru:").pack(anchor=tk.W)
+        self.query_txt = scrolledtext.ScrolledText(wrap, height=10, wrap=tk.WORD)
+        self.query_txt.pack(fill=tk.BOTH, expand=True, pady=(2, 8))
+        self.query_txt.insert("1.0", query)
+
+        ttk.Label(
+            wrap,
+            text=(
+                "Можно использовать операторы hh.ru: AND, OR, NOT, NAME: и кавычки "
+                "для точной фразы. Например: NAME:(Python OR разработчик) "
+                "AND (LLM OR ChatGPT)."
+            ),
+            justify=tk.LEFT,
+            wraplength=620,
+        ).pack(anchor=tk.W, pady=(0, 8))
+
+        btns = ttk.Frame(wrap)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Сохранить", command=self._on_save).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="Отмена", command=self.destroy).pack(side=tk.RIGHT, padx=(0, 6))
+
+        self.bind("<Escape>", lambda _e: self.destroy())
+        if title:
+            self.query_txt.focus_set()
+        else:
+            title_entry.focus_set()
+        self.grab_set()
+        self.wait_window(self)
+
+    def _on_save(self) -> None:
+        title = self.title_var.get().strip()
+        query = self.query_txt.get("1.0", tk.END).strip()
+        if not query:
+            messagebox.showwarning(
+                "Пустой запрос", "Введите поисковый запрос для hh.ru.", parent=self
+            )
+            return
+        self.result = (title, query)
+        self.destroy()
+
+
+class HHSearchDialog(tk.Toplevel):
+    """Окно поиска по hh.ru с готовыми и пользовательскими запросами."""
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        *,
+        custom_queries: list[dict[str, str]] | None = None,
+        on_custom_queries_changed: Callable[[list[dict[str, str]]], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.title("HH.ru Поиск — готовые и свои запросы")
+        self.geometry("1000x700")
+        self.minsize(820, 560)
         self.transient(parent)
 
-        self.checked: list[bool] = [True] * len(HH_DEFAULT_QUERIES)
+        self.on_custom_queries_changed = on_custom_queries_changed
+        self.custom_queries: list[dict[str, str]] = normalize_hh_custom_queries(
+            custom_queries or []
+        )
+        self.queries: list[tuple[str, str]] = list(HH_DEFAULT_QUERIES) + [
+            (item["title"], item["query"]) for item in self.custom_queries
+        ]
+        self.checked: list[bool] = [True] * len(self.queries)
         self.queue_pos: int = 0
 
         self.var_remote = tk.BooleanVar(value=True)
@@ -180,7 +255,7 @@ class HHSearchDialog(tk.Toplevel):
         self.var_area = tk.StringVar(value="Пусто (без area — все регионы)")
 
         self._build_ui()
-        self._refresh_preview()
+        self._rebuild_tree(select_idx=0)
 
     def _area_code(self) -> str:
         return "113" if "113" in self.var_area.get() else ""
@@ -198,30 +273,46 @@ class HHSearchDialog(tk.Toplevel):
         wrap = ttk.Frame(self, padding=10)
         wrap.pack(fill=tk.BOTH, expand=True)
 
-        info = ttk.LabelFrame(wrap, text="Чек-лист фильтров и проверки компании на hh.ru", padding=8)
+        info = ttk.LabelFrame(
+            wrap, text="Как работают галочки и что проверять на hh.ru", padding=8
+        )
         info.pack(fill=tk.X, pady=(0, 8))
         ttk.Label(
             info,
             text=(
-                "• В ссылках ниже уже настроены: Удалённо, опыт «Нет опыта» + «1–3 года», "
-                "сортировка «По дате», галочки «Искать только» и «Слова-исключения» сняты.\n"
-                "• На странице вакансии проверяйте: галочку проверки компании на hh, "
-                "рейтинг (не 1.0–2.0) и отсутствие оплаты подписок за свой счёт.\n"
-                "• Если hh.ru по кукам всё равно подставит ваш город — выберите справа «Россия (area=113)»."
+                "• Галочки ниже — это фильтры hh.ru. Стоит галочка — фильтр применяется, "
+                "снята — hh показывает все варианты по этому параметру.\n"
+                "• «Только удалённо»: включено — ищем только удалённую работу; выключено — "
+                "на месте, гибрид и разъездной формат.\n"
+                "• «Без опыта + 1–3 года»: включено — только эти два уровня; выключено — "
+                "любой опыт.\n"
+                "• На странице вакансии проверяйте галочку проверки компании на hh и "
+                "рейтинг (не 1.0–2.0).\n"
+                "• Если hh.ru подставит регион по кукам, выберите справа нужный вариант."
             ),
             justify=tk.LEFT,
+            wraplength=940,
         ).pack(anchor=tk.W)
 
         flt = ttk.Frame(wrap)
         flt.pack(fill=tk.X, pady=(0, 8))
         ttk.Checkbutton(
-            flt, text="Только удалённо", variable=self.var_remote, command=self._refresh_preview
+            flt,
+            text="Только удалённо (иначе — все форматы)",
+            variable=self.var_remote,
+            command=self._refresh_preview,
         ).pack(side=tk.LEFT, padx=(0, 12))
         ttk.Checkbutton(
-            flt, text="Опыт: Нет опыта + 1–3 года", variable=self.var_exp, command=self._refresh_preview
+            flt,
+            text="Опыт: без опыта + 1–3 года (иначе — любой)",
+            variable=self.var_exp,
+            command=self._refresh_preview,
         ).pack(side=tk.LEFT, padx=(0, 12))
         ttk.Checkbutton(
-            flt, text="Сортировка: По дате", variable=self.var_sort, command=self._refresh_preview
+            flt,
+            text="Сортировка: по дате",
+            variable=self.var_sort,
+            command=self._refresh_preview,
         ).pack(side=tk.LEFT, padx=(0, 12))
 
         ttk.Label(flt, text="Регион:").pack(side=tk.LEFT)
@@ -253,15 +344,27 @@ class HHSearchDialog(tk.Toplevel):
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
 
-        for idx, (title, q) in enumerate(HH_DEFAULT_QUERIES):
-            self.tree.insert("", tk.END, iid=str(idx), values=("☑", idx + 1, title, q))
-        self.tree.selection_set("0")
-        self.tree.focus("0")
-
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._refresh_preview())
         self.tree.bind("<Double-1>", lambda _e: self._open_selected())
         self.tree.bind("<space>", self._toggle_space)
         self.tree.bind("<Button-1>", self._on_tree_click)
+
+        manage = ttk.Frame(wrap)
+        manage.pack(fill=tk.X, pady=(0, 8))
+        ttk.Button(
+            manage, text="➕ Добавить свой запрос", command=self._add_custom
+        ).pack(side=tk.LEFT)
+        ttk.Button(manage, text="✏ Изменить", command=self._edit_custom).pack(
+            side=tk.LEFT, padx=(6, 0)
+        )
+        ttk.Button(manage, text="🗑 Удалить", command=self._delete_custom).pack(
+            side=tk.LEFT, padx=(6, 0)
+        )
+        ttk.Label(
+            manage,
+            text="Встроенные запросы редактировать нельзя — добавьте свой.",
+            foreground="gray",
+        ).pack(side=tk.RIGHT)
 
         ttk.Label(wrap, text="Формула и итоговая ссылка выбранного запроса:").pack(anchor=tk.W)
         self.preview_txt = scrolledtext.ScrolledText(
@@ -274,11 +377,7 @@ class HHSearchDialog(tk.Toplevel):
         ttk.Button(btns, text="🌐 Открыть выбранный", command=self._open_selected).pack(
             side=tk.LEFT, padx=(0, 6)
         )
-        self.btn_next = ttk.Button(
-            btns,
-            text=f"➡ Открыть следующий (1/{len(HH_DEFAULT_QUERIES)})",
-            command=self._open_next,
-        )
+        self.btn_next = ttk.Button(btns, text="➡ Открыть следующий", command=self._open_next)
         self.btn_next.pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(
             btns,
@@ -294,9 +393,33 @@ class HHSearchDialog(tk.Toplevel):
             side=tk.RIGHT, padx=(0, 6)
         )
 
+    def _rebuild_tree(self, select_idx: int | None = None) -> None:
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        for idx, (title, query) in enumerate(self.queries):
+            mark = "☑" if self.checked[idx] else "☐"
+            self.tree.insert("", tk.END, iid=str(idx), values=(mark, idx + 1, title, query))
+
+        if self.queries:
+            if select_idx is None:
+                select_idx = 0
+            select_idx = max(0, min(select_idx, len(self.queries) - 1))
+            self.tree.selection_set(str(select_idx))
+            self.tree.focus(str(select_idx))
+            self.tree.see(str(select_idx))
+
+        self._refresh_preview()
+        self._update_next_button()
+
     def _selected_idx(self) -> int:
         sel = self.tree.selection()
-        return int(sel[0]) if sel else 0
+        if not sel:
+            return 0
+        try:
+            idx = int(sel[0])
+        except ValueError:
+            return 0
+        return idx if 0 <= idx < len(self.queries) else 0
 
     def _on_tree_click(self, event: tk.Event) -> None:
         if self.tree.identify_column(event.x) == "#1":
@@ -309,45 +432,129 @@ class HHSearchDialog(tk.Toplevel):
         return "break"
 
     def _toggle_idx(self, idx: int) -> None:
+        if not 0 <= idx < len(self.checked):
+            return
         self.checked[idx] = not self.checked[idx]
-        title, q = HH_DEFAULT_QUERIES[idx]
+        title, query = self.queries[idx]
         mark = "☑" if self.checked[idx] else "☐"
-        self.tree.item(str(idx), values=(mark, idx + 1, title, q))
+        self.tree.item(str(idx), values=(mark, idx + 1, title, query))
 
     def _refresh_preview(self) -> None:
+        if not self.queries:
+            return
         idx = self._selected_idx()
-        title, q = HH_DEFAULT_QUERIES[idx]
-        url = self._build_url_for(q)
+        title, query = self.queries[idx]
+        url = self._build_url_for(query)
         self.preview_txt.configure(state=tk.NORMAL)
         self.preview_txt.delete("1.0", tk.END)
-        self.preview_txt.insert("1.0", f"[{idx + 1}] {title}\nЗапрос: {q}\nURL: {url}")
+        self.preview_txt.insert("1.0", f"[{idx + 1}] {title}\nЗапрос: {query}\nURL: {url}")
         self.preview_txt.configure(state=tk.DISABLED)
+
+    def _update_next_button(self) -> None:
+        enabled = [i for i, flag in enumerate(self.checked) if flag]
+        next_idx = enabled[self.queue_pos % len(enabled)] if enabled else 0
+        self.btn_next.config(
+            text=f"➡ Открыть следующий ({next_idx + 1}/{len(self.queries)})"
+        )
+
+    def _notify_custom_changed(self) -> None:
+        if self.on_custom_queries_changed is None:
+            return
+        self.on_custom_queries_changed([dict(item) for item in self.custom_queries])
+
+    def _add_custom(self) -> None:
+        dialog = HHQueryEditDialog(self)
+        if not dialog.result:
+            return
+        title, query = dialog.result
+        if any(existing_query == query for _title, existing_query in self.queries):
+            messagebox.showinfo(
+                "Запрос уже есть", "Такой запрос уже есть в списке.", parent=self
+            )
+            return
+        if not title:
+            title = f"Мой запрос {len(self.custom_queries) + 1}"
+        self.custom_queries.append({"title": title, "query": query})
+        self.queries.append((title, query))
+        self.checked.append(True)
+        self._notify_custom_changed()
+        self._rebuild_tree(select_idx=len(self.queries) - 1)
+
+    def _edit_custom(self) -> None:
+        idx = self._selected_idx()
+        if idx < len(HH_DEFAULT_QUERIES):
+            messagebox.showinfo(
+                "Встроенный запрос",
+                "Встроенный запрос нельзя изменить. Добавьте свой запрос.",
+                parent=self,
+            )
+            return
+        custom_idx = idx - len(HH_DEFAULT_QUERIES)
+        item = self.custom_queries[custom_idx]
+        dialog = HHQueryEditDialog(self, title=item["title"], query=item["query"])
+        if not dialog.result:
+            return
+        title, query = dialog.result
+        if any(
+            i != idx and existing_query == query
+            for i, (_title, existing_query) in enumerate(self.queries)
+        ):
+            messagebox.showinfo(
+                "Запрос уже есть", "Такой запрос уже есть в списке.", parent=self
+            )
+            return
+        if not title:
+            title = item["title"]
+        self.custom_queries[custom_idx] = {"title": title, "query": query}
+        self.queries[idx] = (title, query)
+        self._notify_custom_changed()
+        self._rebuild_tree(select_idx=idx)
+
+    def _delete_custom(self) -> None:
+        idx = self._selected_idx()
+        if idx < len(HH_DEFAULT_QUERIES):
+            messagebox.showinfo(
+                "Встроенный запрос",
+                "Встроенный запрос нельзя удалить. Удалить можно только свои запросы.",
+                parent=self,
+            )
+            return
+        title, _query = self.queries[idx]
+        if not messagebox.askyesno(
+            "Удалить запрос", f"Удалить «{title}» из списка?", parent=self
+        ):
+            return
+        custom_idx = idx - len(HH_DEFAULT_QUERIES)
+        del self.custom_queries[custom_idx]
+        del self.queries[idx]
+        del self.checked[idx]
+        self._notify_custom_changed()
+        self._rebuild_tree(select_idx=min(idx, len(self.queries) - 1))
 
     def _open_selected(self) -> None:
         idx = self._selected_idx()
-        _, q = HH_DEFAULT_QUERIES[idx]
-        webbrowser.open_new_tab(self._build_url_for(q))
+        _, query = self.queries[idx]
+        webbrowser.open_new_tab(self._build_url_for(query))
 
     def _open_next(self) -> None:
         enabled = [i for i, flag in enumerate(self.checked) if flag]
         if not enabled:
-            enabled = list(range(len(HH_DEFAULT_QUERIES)))
+            enabled = list(range(len(self.queries)))
         pos = self.queue_pos % len(enabled)
         idx = enabled[pos]
         self.tree.selection_set(str(idx))
         self.tree.focus(str(idx))
         self.tree.see(str(idx))
         self._refresh_preview()
-        _, q = HH_DEFAULT_QUERIES[idx]
-        webbrowser.open_new_tab(self._build_url_for(q))
+        _, query = self.queries[idx]
+        webbrowser.open_new_tab(self._build_url_for(query))
 
         self.queue_pos = (pos + 1) % len(enabled)
-        next_num = enabled[self.queue_pos] + 1
-        self.btn_next.config(text=f"➡ Открыть следующий ({next_num}/{len(HH_DEFAULT_QUERIES)})")
+        self._update_next_button()
 
     def _open_all_checked(self) -> None:
         urls = [
-            self._build_url_for(HH_DEFAULT_QUERIES[i][1])
+            self._build_url_for(self.queries[i][1])
             for i, flag in enumerate(self.checked)
             if flag
         ]
@@ -360,12 +567,12 @@ class HHSearchDialog(tk.Toplevel):
     def _copy_query(self) -> None:
         idx = self._selected_idx()
         self.clipboard_clear()
-        self.clipboard_append(HH_DEFAULT_QUERIES[idx][1])
+        self.clipboard_append(self.queries[idx][1])
 
     def _copy_url(self) -> None:
         idx = self._selected_idx()
         self.clipboard_clear()
-        self.clipboard_append(self._build_url_for(HH_DEFAULT_QUERIES[idx][1]))
+        self.clipboard_append(self._build_url_for(self.queries[idx][1]))
 
 
 class JobRadarApp:
@@ -392,6 +599,7 @@ class JobRadarApp:
         self.seen_keys: set[str] = set()
         self.starred_keys: set[str] = set()
         self.hidden_keys: set[str] = set()
+        self.hh_custom_queries: list[dict[str, str]] = []
 
         self._build_ui()
         self._load_sources()
@@ -882,6 +1090,9 @@ class JobRadarApp:
                 self.seen_keys = set(s.get("seen_keys", []))
                 self.starred_keys = set(s.get("starred_keys", []))
                 self.hidden_keys = set(s.get("hidden_keys", []))
+                self.hh_custom_queries = normalize_hh_custom_queries(
+                    s.get("hh_custom_queries", [])
+                )
             except (OSError, ValueError) as exc:
                 logger.debug("Не удалось прочитать настройки: %s", exc)
         self._refresh_profile_combo()
@@ -904,6 +1115,7 @@ class JobRadarApp:
             "seen_keys": list(self.seen_keys)[-6000:],
             "starred_keys": list(self.starred_keys),
             "hidden_keys": list(self.hidden_keys)[-3000:],
+            "hh_custom_queries": self.hh_custom_queries,
         }
         try:
             SETTINGS_FILE.write_text(
@@ -1002,7 +1214,15 @@ class JobRadarApp:
         )
 
     def open_hh_search(self) -> None:
-        HHSearchDialog(self.root)
+        HHSearchDialog(
+            self.root,
+            custom_queries=self.hh_custom_queries,
+            on_custom_queries_changed=self._set_hh_custom_queries,
+        )
+
+    def _set_hh_custom_queries(self, queries: list[dict[str, str]]) -> None:
+        self.hh_custom_queries = normalize_hh_custom_queries(queries)
+        self._save_settings()
 
     def _on_close(self) -> None:
         self.stop_event.set()

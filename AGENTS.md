@@ -9,7 +9,7 @@ Windows-first desktop app (Tkinter + Telethon/MTProto) that downloads Telegram c
 ```powershell
 python -m pip install -r requirements-dev.txt   # telethon + ruff; runtime-only is requirements.txt
 python main.py                                   # GUI; needs .env and an authorized session
-python -m unittest discover -s tests -v          # full suite (9 fast, offline tests)
+python -m unittest discover -s tests -v          # full suite (10 fast, offline tests)
 python -m unittest tests.test_radar.TestTgVacancyRadar.test_parse_channel_entry_formats -v
 python -m ruff check .                           # no ruff config; defaults apply
 ```
@@ -34,5 +34,5 @@ python -m ruff check .                           # no ruff config; defaults appl
 - Dates are stored as naive UTC strings `YYYY-MM-DD HH:MM`; sorting uses lexicographic order.
 - Экспорт `.txt`/`.csv` пишется без диалога в `exports/` (gitignored), имя `tg_vacancies_YYYY-MM-DD_HH-MM-SS`, при совпадении — суффикс `_2`, `_3`.
 - Treeview row `iid` is the index into `filtered_posts`; handlers convert the selection to `int(iid)`, so displayed rows and `filtered_posts` must stay in sync.
-- `data/radar_settings.json` autosaves from many UI actions, including `apply_filters`; update load and save together when changing persisted fields.
+- `data/radar_settings.json` autosaves from many UI actions, including `apply_filters`; update load and save together when changing persisted fields. Custom HH queries are stored there as `hh_custom_queries`.
 - User-facing text, logs, prompts, and README are Russian; preserve Russian strings and style.

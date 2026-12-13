@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from app.config import read_env_dict
+from app.config import normalize_hh_custom_queries, read_env_dict
 from app.filtering import FilterParams, calc_fit_score, filter_and_rank_posts
 from app.parser_utils import (
     clean_source_lines,
@@ -117,6 +117,24 @@ class TestTgVacancyRadar(unittest.TestCase):
             parsed = read_env_dict(env_p)
             self.assertEqual(parsed["TG_API_ID"], "12345")
             self.assertEqual(parsed["LOG_LEVEL"], "DEBUG")
+
+    def test_normalize_hh_custom_queries(self) -> None:
+        raw = [
+            {"title": "  Python  ", "query": " NAME:(Python) "},
+            {"title": "", "query": "LLM"},
+            {"title": "Дубль", "query": "NAME:(Python)"},
+            {"title": "Пусто", "query": "   "},
+            "не словарь",
+        ]
+        self.assertEqual(
+            normalize_hh_custom_queries(raw),
+            [
+                {"title": "Python", "query": "NAME:(Python)"},
+                {"title": "Мой запрос 2", "query": "LLM"},
+            ],
+        )
+        self.assertEqual(normalize_hh_custom_queries(None), [])
+        self.assertEqual(normalize_hh_custom_queries("строка"), [])
 
 
 if __name__ == "__main__":
