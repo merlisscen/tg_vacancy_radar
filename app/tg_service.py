@@ -6,7 +6,7 @@ import asyncio
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from telethon import TelegramClient, errors
@@ -139,7 +139,7 @@ class RadarTelegramService:
                     errors.RPCError,
                     ConnectionError,
                     OSError,
-                    asyncio.TimeoutError,
+                    TimeoutError,
                     ValueError,
                     RuntimeError,
                 ) as exc:
@@ -154,7 +154,7 @@ class RadarTelegramService:
     async def _fetch_single(
         self, client: TelegramClient, chat_obj: Any, actual_kind: str, label: str, task: SourceTask
     ) -> list[dict[str, Any]]:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=task.days)
+        cutoff = datetime.now(UTC) - timedelta(days=task.days)
         entity = await client.get_input_entity(chat_obj)
         collected: list[dict[str, Any]] = []
         offset_id = 0
@@ -274,7 +274,7 @@ class RadarTelegramService:
                     errors.RPCError,
                     ConnectionError,
                     OSError,
-                    asyncio.TimeoutError,
+                    TimeoutError,
                     ValueError,
                     RuntimeError,
                 ) as exc:

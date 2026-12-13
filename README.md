@@ -46,6 +46,7 @@ tg_vacancy_radar/
 ## Запуск тестов и линтера
 
 ```bash
+python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
 python -m ruff check .
 ```
