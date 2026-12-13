@@ -14,7 +14,7 @@ import threading
 import tkinter as tk
 import webbrowser
 from datetime import datetime
-from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
+from tkinter import messagebox, scrolledtext, simpledialog, ttk
 from typing import Any
 
 from app.config import (
@@ -24,12 +24,14 @@ from app.config import (
     CHANNELS_FILE,
     CHATS_FILE,
     DATA_DIR,
+    EXPORTS_DIR,
     SETTINGS_FILE,
     STARTER_CHANNELS,
     STARTER_CHATS,
     TGSTAT_IT_URL,
     load_env_config,
 )
+from app.export_utils import build_export_path
 from app.filtering import FilterParams, filter_and_rank_posts
 from app.parser_utils import clean_source_lines, post_uid
 from app.tg_service import RadarTelegramService, SessionAuthError, SourceTask
@@ -930,14 +932,6 @@ class JobRadarApp:
         if not self.filtered_posts:
             messagebox.showinfo("Нет данных", "В выборке пусто.")
             return
-        path = filedialog.asksaveasfilename(
-            title="Сохранить в TXT",
-            defaultextension=".txt",
-            initialfile=f"tg_vacancies_{datetime.now().strftime('%m-%d')}.txt",
-            filetypes=[("Text files", "*.txt")],
-        )
-        if not path:
-            return
         lines = [
             f"Профиль: {self.active_profile_name} | Найдено: {len(self.filtered_posts)}",
             "=" * 72,
@@ -946,37 +940,45 @@ class JobRadarApp:
             lines.append(
                 f"\n### [{i}] Балл:{p['_score']} | {p['source']} | {p['date']} | {p.get('url', '')}\n{p['text']}\n"
             )
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
-        self._log(f"Сохранено в TXT: {len(self.filtered_posts)} шт.")
+        try:
+            EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+            path = build_export_path(EXPORTS_DIR, ".txt")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines))
+        except OSError as exc:
+            self._log(f"Не удалось сохранить TXT: {exc}")
+            messagebox.showerror("Ошибка сохранения", f"Не удалось сохранить TXT:\n{exc}")
+            return
+        self._log(f"Сохранено в TXT: {len(self.filtered_posts)} шт. → {path}")
+        messagebox.showinfo("Сохранено", f"TXT сохранён в папку exports:\n{path}")
 
     def export_csv(self) -> None:
         if not self.filtered_posts:
             return
-        path = filedialog.asksaveasfilename(
-            title="Сохранить в CSV",
-            defaultextension=".csv",
-            initialfile=f"tg_vacancies_{datetime.now().strftime('%m-%d')}.csv",
-            filetypes=[("CSV files", "*.csv")],
-        )
-        if not path:
+        try:
+            EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+            path = build_export_path(EXPORTS_DIR, ".csv")
+            with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f, delimiter=";")
+                w.writerow(["Избранное", "Балл", "Дата", "Тип", "Источник", "Ключи", "Ссылка", "Текст"])
+                for p in self.filtered_posts:
+                    clean = re.sub(r"[\r\n]+", " ", str(p["text"]))
+                    star = "Да" if p["_key"] in self.starred_keys else ""
+                    w.writerow(
+                        [
+                            star,
+                            p["_score"],
+                            p["date"],
+                            p.get("kind", ""),
+                            p["source"],
+                            p["matched"],
+                            p.get("url", ""),
+                            clean,
+                        ]
+                    )
+        except OSError as exc:
+            self._log(f"Не удалось сохранить CSV: {exc}")
+            messagebox.showerror("Ошибка сохранения", f"Не удалось сохранить CSV:\n{exc}")
             return
-        with open(path, "w", newline="", encoding="utf-8-sig") as f:
-            w = csv.writer(f, delimiter=";")
-            w.writerow(["Избранное", "Балл", "Дата", "Тип", "Источник", "Ключи", "Ссылка", "Текст"])
-            for p in self.filtered_posts:
-                clean = re.sub(r"[\r\n]+", " ", str(p["text"]))
-                star = "Да" if p["_key"] in self.starred_keys else ""
-                w.writerow(
-                    [
-                        star,
-                        p["_score"],
-                        p["date"],
-                        p.get("kind", ""),
-                        p["source"],
-                        p["matched"],
-                        p.get("url", ""),
-                        clean,
-                    ]
-                )
-        self._log(f"Сохранено в CSV: {len(self.filtered_posts)} шт.")
+        self._log(f"Сохранено в CSV: {len(self.filtered_posts)} шт. → {path}")
+        messagebox.showinfo("Сохранено", f"CSV сохранён в папку exports:\n{path}")
