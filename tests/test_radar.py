@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -109,6 +110,89 @@ class TestTgVacancyRadar(unittest.TestCase):
         res = filter_and_rank_posts(sample_posts, params)
         self.assertEqual(len(res), 1)
         self.assertEqual(res[0]["url"], "https://t.me/ch1/3")
+
+    def test_sort_modes_date_score_and_fresh(self) -> None:
+        posts = [
+            {
+                "date": "2026-12-05 10:00",
+                "source": "@old",
+                "kind": "Канал",
+                "url": "https://t.me/old/1",
+                "text": "Вакансия Python разработчик, Claude Code",
+            },
+            {
+                "date": "2026-12-14 09:00",
+                "source": "@mid",
+                "kind": "Канал",
+                "url": "https://t.me/mid/1",
+                "text": "Вакансия Python, удалённо",
+            },
+            {
+                "date": "2026-12-15 09:00",
+                "source": "@new",
+                "kind": "Канал",
+                "url": "https://t.me/new/1",
+                "text": "Вакансия: специалист, условия по договоренности",
+            },
+        ]
+        base = {
+            "use_keywords": False,
+            "smart_antispam": False,
+            "deduplicate": False,
+        }
+        now = datetime(2026, 12, 15, 12, 0)
+
+        by_date = filter_and_rank_posts(posts, FilterParams(sort_mode="date", **base))
+        self.assertEqual(
+            [p["url"] for p in by_date],
+            ["https://t.me/new/1", "https://t.me/mid/1", "https://t.me/old/1"],
+        )
+
+        by_score = filter_and_rank_posts(posts, FilterParams(sort_mode="score", **base))
+        self.assertEqual(
+            [p["url"] for p in by_score],
+            ["https://t.me/old/1", "https://t.me/mid/1", "https://t.me/new/1"],
+        )
+
+        by_fresh = filter_and_rank_posts(
+            posts, FilterParams(sort_mode="fresh", **base), now=now
+        )
+        self.assertEqual(
+            [p["url"] for p in by_fresh],
+            ["https://t.me/mid/1", "https://t.me/new/1", "https://t.me/old/1"],
+        )
+
+    def test_fresh_sort_does_not_lift_empty_new_posts(self) -> None:
+        posts = [
+            {
+                "date": "2026-12-11 10:00",
+                "source": "@old",
+                "kind": "Канал",
+                "url": "https://t.me/old/2",
+                "text": "Вакансия Python, автоматизация, удалённо",
+            },
+            {
+                "date": "2026-12-15 09:00",
+                "source": "@new",
+                "kind": "Канал",
+                "url": "https://t.me/new/2",
+                "text": "Вакансия: специалист, условия по договоренности",
+            },
+        ]
+        res = filter_and_rank_posts(
+            posts,
+            FilterParams(
+                sort_mode="fresh",
+                use_keywords=False,
+                smart_antispam=False,
+                deduplicate=False,
+            ),
+            now=datetime(2026, 12, 15, 12, 0),
+        )
+        self.assertEqual(
+            [p["url"] for p in res],
+            ["https://t.me/old/2", "https://t.me/new/2"],
+        )
 
     def test_read_env_dict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

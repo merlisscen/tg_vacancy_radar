@@ -42,6 +42,11 @@ from app.tg_service import RadarTelegramService, SessionAuthError, SourceTask
 
 logger = logging.getLogger(__name__)
 
+SORT_SCORE_LABEL = "🔥 Сначала подходящие мне"
+SORT_DATE_LABEL = "🕒 Сначала самые свежие"
+SORT_FRESH_LABEL = "🆕 Новые + высокий балл"
+SORT_LABELS = (SORT_SCORE_LABEL, SORT_DATE_LABEL, SORT_FRESH_LABEL)
+
 
 def enable_windows_dpi() -> None:
     """Включает чёткое масштабирование шрифтов на экранах Windows с высоким DPI."""
@@ -853,11 +858,11 @@ class JobRadarApp:
         src_cb.bind("<<ComboboxSelected>>", lambda _e: self.apply_filters())
 
         ttk.Label(opt2, text="Сортировка:").pack(side=tk.LEFT)
-        self.sort_var = tk.StringVar(value="🔥 Сначала подходящие мне")
+        self.sort_var = tk.StringVar(value=SORT_SCORE_LABEL)
         sort_cb = ttk.Combobox(
             opt2,
             textvariable=self.sort_var,
-            values=["🔥 Сначала подходящие мне", "🕒 Сначала самые свежие"],
+            values=list(SORT_LABELS),
             state="readonly",
             width=26,
         )
@@ -878,7 +883,12 @@ class JobRadarApp:
         self.count_lbl.pack(side=tk.RIGHT, padx=4)
 
         res_box = ttk.LabelFrame(
-            right_col, text="ШАГ 3. Вакансии (Двойной клик = ⭐, Delete = скрыть мусор)", padding=6
+            right_col,
+            text=(
+                "ШАГ 3. Вакансии (Двойной клик = ⭐, Delete = скрыть мусор; "
+                "клик по «Дата» = новые + балл)"
+            ),
+            padding=6,
         )
         res_box.pack(fill=tk.BOTH, expand=True)
 
@@ -891,8 +901,12 @@ class JobRadarApp:
         cols = ("status", "score", "date", "source", "matched", "preview")
         self.tree = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="browse")
         self.tree.heading("status", text="Метка")
-        self.tree.heading("score", text="Балл")
-        self.tree.heading("date", text="Дата (UTC)")
+        self.tree.heading(
+            "score", text="Балл", command=lambda: self._set_sort_mode("score")
+        )
+        self.tree.heading(
+            "date", text="Дата (UTC)", command=self._on_date_heading_click
+        )
         self.tree.heading("source", text="Источник")
         self.tree.heading("matched", text="Ключи")
         self.tree.heading("preview", text="Краткий текст вакансии")
@@ -1087,6 +1101,9 @@ class JobRadarApp:
                 self.smart_antispam_var.set(bool(s.get("smart_antispam", True)))
                 self.dedup_var.set(bool(s.get("dedup", True)))
                 self.hide_seen_var.set(bool(s.get("hide_seen", False)))
+                saved_sort = s.get("sort_mode", "")
+                if saved_sort in SORT_LABELS:
+                    self.sort_var.set(saved_sort)
                 self.seen_keys = set(s.get("seen_keys", []))
                 self.starred_keys = set(s.get("starred_keys", []))
                 self.hidden_keys = set(s.get("hidden_keys", []))
@@ -1097,6 +1114,7 @@ class JobRadarApp:
                 logger.debug("Не удалось прочитать настройки: %s", exc)
         self._refresh_profile_combo()
         self._apply_profile_to_widgets(self.active_profile_name)
+        self._update_sort_headings()
 
     def _save_settings(self) -> None:
         data = {
@@ -1112,6 +1130,7 @@ class JobRadarApp:
             "smart_antispam": self.smart_antispam_var.get(),
             "dedup": self.dedup_var.get(),
             "hide_seen": self.hide_seen_var.get(),
+            "sort_mode": self.sort_var.get(),
             "seen_keys": list(self.seen_keys)[-6000:],
             "starred_keys": list(self.starred_keys),
             "hidden_keys": list(self.hidden_keys)[-3000:],
@@ -1375,6 +1394,43 @@ class JobRadarApp:
         seen = "✓" if key in self.seen_keys else "🆕"
         return f"{star} {seen}".strip()
 
+    def _current_sort_mode(self) -> str:
+        """Возвращает текущий режим сортировки: score, date или fresh."""
+        value = self.sort_var.get()
+        if value == SORT_FRESH_LABEL:
+            return "fresh"
+        if value == SORT_DATE_LABEL:
+            return "date"
+        return "score"
+
+    def _set_sort_mode(self, mode: str) -> None:
+        """Переключает сортировку по клику на заголовок колонки."""
+        label = {
+            "score": SORT_SCORE_LABEL,
+            "date": SORT_DATE_LABEL,
+            "fresh": SORT_FRESH_LABEL,
+        }.get(mode)
+        if label is None:
+            return
+        if self.sort_var.get() != label:
+            self.sort_var.set(label)
+        self.apply_filters()
+
+    def _on_date_heading_click(self) -> None:
+        """Клик по «Дата»: сначала новые + балл, повторно — чистая хронология."""
+        self._set_sort_mode("date" if self._current_sort_mode() == "fresh" else "fresh")
+
+    def _update_sort_headings(self) -> None:
+        """Показывает стрелкой, по какой колонке сейчас отсортирована таблица."""
+        mode = self._current_sort_mode()
+        self.tree.heading("score", text="Балл ▼" if mode == "score" else "Балл")
+        if mode == "fresh":
+            self.tree.heading("date", text="Дата (UTC) ⚡")
+        elif mode == "date":
+            self.tree.heading("date", text="Дата (UTC) ▼")
+        else:
+            self.tree.heading("date", text="Дата (UTC)")
+
     def apply_filters(self) -> None:
         self._save_settings()
         params = FilterParams(
@@ -1384,7 +1440,7 @@ class JobRadarApp:
             hide_seen=self.hide_seen_var.get(),
             only_starred=self.only_starred_var.get(),
             source_mode=self.src_filter_var.get(),
-            sort_by_score=self.sort_var.get().startswith("🔥"),
+            sort_mode=self._current_sort_mode(),
             plus_raw=self._get_text_widget(self.plus_txt),
             minus_raw=self._get_text_widget(self.minus_txt),
             search_query=self.search_var.get(),
@@ -1409,6 +1465,7 @@ class JobRadarApp:
         self.count_lbl.config(
             text=f"Найдено: {len(self.filtered_posts)} (в кэше: {len(self.all_posts)})"
         )
+        self._update_sort_headings()
 
     def _on_select_post(self, _event: tk.Event) -> None:
         sel = self.tree.selection()

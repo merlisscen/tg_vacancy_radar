@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from app.config import AD_AND_RESUME_JUNK, VACANCY_SIGNALS
@@ -19,6 +20,7 @@ class FilterParams:
     only_starred: bool = False
     source_mode: str = "Все"  # "Все" | "Только Каналы" | "Только Чаты"
     sort_by_score: bool = True
+    sort_mode: str = ""  # "score" | "date" | "fresh"; пусто — берётся из sort_by_score
     plus_raw: str = ""
     minus_raw: str = ""
     search_query: str = ""
@@ -91,8 +93,28 @@ def split_keywords(raw: str) -> list[str]:
     return [w.strip().lower() for w in re.split(r"[,\n]+", raw) if w.strip()]
 
 
+_SORT_MODES = ("score", "date", "fresh")
+
+
+def _parse_post_date(value: Any) -> datetime | None:
+    """Разбирает дату поста вида «YYYY-MM-DD HH:MM» (naive UTC)."""
+    try:
+        return datetime.strptime(str(value)[:16], "%Y-%m-%d %H:%M")
+    except ValueError:
+        return None
+
+
+def _freshness_rank(score: int, date_value: Any, now: datetime) -> int:
+    """Балл с бонусом за свежесть: сегодня +6, дальше −1 за каждый день."""
+    dt = _parse_post_date(date_value)
+    if dt is None:
+        return score
+    age_days = max(0, (now - dt).days)
+    return score + max(0, 6 - age_days)
+
+
 def filter_and_rank_posts(
-    posts: list[dict[str, Any]], params: FilterParams
+    posts: list[dict[str, Any]], params: FilterParams, *, now: datetime | None = None
 ) -> list[dict[str, Any]]:
     """Фильтрует массив постов по параметрам профиля и сортирует результат."""
     plus_list = split_keywords(params.plus_raw)
@@ -149,9 +171,22 @@ def filter_and_rank_posts(
         item["matched"] = ", ".join(matched_tags[:4]) if matched_tags else "все подряд"
         out.append(item)
 
-    if params.sort_by_score:
-        out.sort(key=lambda x: (x["_score"], x.get("date", "")), reverse=True)
+    mode = params.sort_mode if params.sort_mode in _SORT_MODES else (
+        "score" if params.sort_by_score else "date"
+    )
+    if mode == "score":
+        out.sort(key=lambda x: (x["_score"], str(x.get("date", ""))), reverse=True)
+    elif mode == "date":
+        out.sort(key=lambda x: (str(x.get("date", "")), x["_score"]), reverse=True)
     else:
-        out.sort(key=lambda x: x.get("date", ""), reverse=True)
+        ref = now or datetime.now(UTC).replace(tzinfo=None)
+        out.sort(
+            key=lambda x: (
+                _freshness_rank(x["_score"], x.get("date", ""), ref),
+                str(x.get("date", "")),
+                x["_score"],
+            ),
+            reverse=True,
+        )
 
     return out
