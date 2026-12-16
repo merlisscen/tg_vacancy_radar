@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from telethon import TelegramClient, errors
@@ -40,6 +41,32 @@ class SourceTask:
 
 class SessionAuthError(RuntimeError):
     """Выбрасывается, когда файл сессии Telethon отсутствует или не авторизован."""
+
+
+def session_file_path(cfg: AppEnvConfig) -> Path:
+    """Полный путь к .session-файлу с учётом TG_SESSION_NAME."""
+    return cfg.session_path.with_name(cfg.session_path.name + ".session")
+
+
+def build_telegram_client(cfg: AppEnvConfig) -> TelegramClient:
+    """Создаёт TelegramClient с параметрами устройства из конфигурации."""
+    if cfg.api_id == 2040:
+        dev_model, sys_ver, app_ver = "Desktop", "Windows 11", "6.6.2 x64"
+    else:
+        dev_model, sys_ver, app_ver = "Windows PC", "Windows 11", "1.42.0"
+    return TelegramClient(
+        str(cfg.session_path),
+        cfg.api_id,
+        cfg.api_hash,
+        device_model=dev_model,
+        system_version=sys_ver,
+        app_version=app_ver,
+        lang_code="ru",
+        system_lang_code="ru-RU",
+        connection_retries=5,
+        retry_delay=2,
+        timeout=25,
+    )
 
 
 class FloodWaitAbortError(RuntimeError):
@@ -154,31 +181,15 @@ class RadarTelegramService:
         self._cache_dirty = True
 
     def _build_client(self) -> TelegramClient:
-        if self.cfg.api_id == 2040:
-            dev_model, sys_ver, app_ver = "Desktop", "Windows 11", "6.6.2 x64"
-        else:
-            dev_model, sys_ver, app_ver = "Windows PC", "Windows 11", "1.42.0"
-        return TelegramClient(
-            str(self.cfg.session_path),
-            self.cfg.api_id,
-            self.cfg.api_hash,
-            device_model=dev_model,
-            system_version=sys_ver,
-            app_version=app_ver,
-            lang_code="ru",
-            system_lang_code="ru-RU",
-            connection_retries=5,
-            retry_delay=2,
-            timeout=25,
-        )
+        return build_telegram_client(self.cfg)
 
     async def _connect_authorized(self) -> TelegramClient:
-        session_file = self.cfg.session_path.with_suffix(".session")
+        session_file = session_file_path(self.cfg)
         if not session_file.exists():
             raise SessionAuthError(
                 f"Файл сессии не найден: {session_file}\n\n"
-                "Положите авторизованный .session файл в папку data/ "
-                "(или укажите его имя в .env -> TG_SESSION_NAME)."
+                "Войдите в Telegram через кнопку «🔐 Войти в Telegram» "
+                "(QR-код или номер телефона) или укажите имя сессии в .env -> TG_SESSION_NAME."
             )
         client = self._build_client()
         await client.connect()

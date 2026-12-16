@@ -1,9 +1,10 @@
-"""Утилиты формирования путей для выгрузки вакансий."""
+"""Утилиты формирования путей и текста для выгрузки вакансий."""
 
 from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 
 def build_export_path(
@@ -22,3 +23,15 @@ def build_export_path(
         candidate = directory / f"{prefix}_{stamp}_{counter}{ext}"
         counter += 1
     return candidate
+
+
+def build_ai_prompt_text(prompt_lines: list[str], posts: list[dict[str, Any]]) -> str:
+    """Склеивает промпт и вакансии в единый текст для буфера обмена или .txt."""
+    lines = list(prompt_lines)
+    for i, post in enumerate(posts, 1):
+        lines.append(
+            f"\n### [{i}] Балл:{post.get('_score', 0)} | {post.get('source', '')} "
+            f"({post.get('kind', '')}) | {post.get('date', '')} | {post.get('url', '')}\n"
+            f"{post.get('text', '')}"
+        )
+    return "\n".join(lines)

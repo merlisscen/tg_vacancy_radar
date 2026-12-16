@@ -32,12 +32,15 @@ from app.config import (
     STARTER_CHANNELS,
     STARTER_CHATS,
     TGSTAT_IT_URL,
+    AppEnvConfig,
     load_env_config,
     normalize_hh_custom_queries,
 )
-from app.export_utils import build_export_path
+from app.export_utils import build_ai_prompt_text, build_export_path
 from app.filtering import FilterParams, filter_and_rank_posts
-from app.parser_utils import clean_source_lines, parse_exported_txt_posts, post_uid
+from app.parser_utils import clean_source_lines, parse_exported_txt_posts
+from app.run_utils import format_run_badge, merge_posts_with_run
+from app.tg_auth import TelegramAuthController
 from app.tg_service import RadarTelegramService, SessionAuthError, SourceTask
 
 logger = logging.getLogger(__name__)
@@ -580,12 +583,435 @@ class HHSearchDialog(tk.Toplevel):
         self.clipboard_append(self._build_url_for(self.queries[idx][1]))
 
 
+class TelegramAuthDialog(tk.Toplevel):
+    """Окно входа в Telegram по QR-коду или номеру телефона."""
+
+    POLL_MS = 120
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        cfg: AppEnvConfig,
+        on_success: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.title("Авторизация Telegram")
+        self.geometry("590x760")
+        self.minsize(550, 700)
+        self.transient(parent)
+        self._cfg = cfg
+        self._on_success = on_success
+        self._events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._closed = False
+        self._poll_job: str | None = None
+        self._code_requested = False
+
+        self._method_var = tk.StringVar(value="qr")
+        self._phone_var = tk.StringVar()
+        self._code_var = tk.StringVar()
+        self._password_var = tk.StringVar()
+
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Escape>", lambda _e: self._on_close())
+        self._auth = TelegramAuthController(
+            cfg, lambda kind, payload=None: self._events.put((kind, payload))
+        )
+        self._poll_job = self.after(self.POLL_MS, self._poll_events)
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self._auth.check_session()
+
+    def _build_ui(self) -> None:
+        wrap = ttk.Frame(self, padding=12)
+        wrap.pack(fill=tk.BOTH, expand=True)
+
+        self.status_lbl = ttk.Label(
+            wrap,
+            text="Проверяю сессию Telegram…",
+            wraplength=545,
+            justify=tk.LEFT,
+            font=("Segoe UI", 10, "bold"),
+        )
+        self.status_lbl.pack(fill=tk.X, pady=(0, 8))
+
+        bar = ttk.Frame(wrap)
+        bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+        ttk.Button(bar, text="🔄 Проверить сессию", command=self._check_session).pack(side=tk.LEFT)
+        ttk.Button(bar, text="Закрыть", command=self._on_close).pack(side=tk.RIGHT)
+
+        body = ttk.Frame(wrap)
+        body.pack(fill=tk.BOTH, expand=True)
+        self._body = body
+
+        self.account_frame = ttk.LabelFrame(body, text="Текущая сессия", padding=8)
+        self.account_lbl = ttk.Label(self.account_frame, text="", wraplength=510, justify=tk.LEFT)
+        self.account_lbl.pack(anchor=tk.W)
+        ttk.Button(
+            self.account_frame,
+            text="Войти под другим аккаунтом",
+            command=self._confirm_relogin,
+        ).pack(anchor=tk.W, pady=(8, 0))
+
+        self.login_frame = ttk.Frame(body)
+        method_row = ttk.Frame(self.login_frame)
+        method_row.pack(fill=tk.X)
+        ttk.Radiobutton(
+            method_row,
+            text="📱 QR-код",
+            variable=self._method_var,
+            value="qr",
+            command=self._on_method_change,
+        ).pack(side=tk.LEFT, padx=(0, 16))
+        ttk.Radiobutton(
+            method_row,
+            text="☎ Номер телефона",
+            variable=self._method_var,
+            value="phone",
+            command=self._on_method_change,
+        ).pack(side=tk.LEFT)
+        ttk.Label(
+            self.login_frame,
+            text=(
+                "QR удобнее: не нужен код из SMS/Firebase. Для входа по номеру код придёт "
+                "в Telegram или по SMS в зависимости от TG_API_ID в .env."
+            ),
+            wraplength=540,
+            justify=tk.LEFT,
+            foreground="gray",
+        ).pack(anchor=tk.W, pady=(4, 6))
+
+        self.qr_frame = ttk.LabelFrame(self.login_frame, text="Вход по QR-коду", padding=8)
+        ttk.Label(
+            self.qr_frame,
+            text=(
+                "Открой Telegram на телефоне → Настройки → Устройства → "
+                "Подключить устройство и отсканируй QR-код."
+            ),
+            wraplength=510,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W)
+        self.qr_canvas = tk.Canvas(
+            self.qr_frame,
+            width=260,
+            height=260,
+            bg="white",
+            highlightthickness=1,
+            highlightbackground="#cccccc",
+        )
+        self.qr_canvas.pack(pady=6)
+        self.qr_status_lbl = ttk.Label(
+            self.qr_frame, text="Нажми «Запустить QR-вход»", wraplength=510, justify=tk.LEFT
+        )
+        self.qr_status_lbl.pack(anchor=tk.W)
+        self.btn_qr = ttk.Button(
+            self.qr_frame, text="Запустить QR-вход", command=self._start_qr
+        )
+        self.btn_qr.pack(anchor=tk.W, pady=(6, 0))
+
+        self.phone_frame = ttk.LabelFrame(
+            self.login_frame, text="Вход по номеру телефона", padding=8
+        )
+        row_phone = ttk.Frame(self.phone_frame)
+        row_phone.pack(fill=tk.X)
+        ttk.Label(row_phone, text="Номер (в формате +7…):").pack(side=tk.LEFT)
+        self.phone_entry = ttk.Entry(row_phone, textvariable=self._phone_var, width=23)
+        self.phone_entry.pack(side=tk.LEFT, padx=(6, 6))
+        self.btn_send_code = ttk.Button(
+            row_phone, text="Отправить код", command=self._request_code
+        )
+        self.btn_send_code.pack(side=tk.LEFT)
+        self.phone_status_lbl = ttk.Label(
+            self.phone_frame, text="", wraplength=510, justify=tk.LEFT
+        )
+        self.phone_status_lbl.pack(anchor=tk.W, pady=(6, 0))
+        row_code = ttk.Frame(self.phone_frame)
+        row_code.pack(fill=tk.X, pady=(6, 0))
+        ttk.Label(row_code, text="Код из Telegram:").pack(side=tk.LEFT)
+        self.code_entry = ttk.Entry(
+            row_code, textvariable=self._code_var, width=12, state=tk.DISABLED
+        )
+        self.code_entry.pack(side=tk.LEFT, padx=(6, 6))
+        self.btn_confirm_code = ttk.Button(
+            row_code, text="Подтвердить код", command=self._confirm_code, state=tk.DISABLED
+        )
+        self.btn_confirm_code.pack(side=tk.LEFT)
+        self.btn_resend_code = ttk.Button(
+            self.phone_frame,
+            text="Отправить код ещё раз",
+            command=self._request_code,
+            state=tk.DISABLED,
+        )
+        self.btn_resend_code.pack(anchor=tk.W, pady=(6, 0))
+
+        self.twofa_frame = ttk.LabelFrame(body, text="Облачный пароль 2FA", padding=8)
+        ttk.Label(
+            self.twofa_frame,
+            text="У аккаунта включена двухфакторная защита. Введи облачный пароль:",
+        ).pack(anchor=tk.W)
+        row_2fa = ttk.Frame(self.twofa_frame)
+        row_2fa.pack(fill=tk.X, pady=(6, 0))
+        self.password_entry = ttk.Entry(
+            row_2fa, textvariable=self._password_var, show="*", width=28
+        )
+        self.password_entry.pack(side=tk.LEFT, padx=(0, 6))
+        self.btn_2fa = ttk.Button(row_2fa, text="Войти", command=self._submit_2fa)
+        self.btn_2fa.pack(side=tk.LEFT)
+        self.password_entry.bind("<Return>", lambda _e: self._submit_2fa())
+
+    # --- Управление видимыми блоками ---
+    def _hide_all_frames(self) -> None:
+        self.account_frame.pack_forget()
+        self.login_frame.pack_forget()
+        self.twofa_frame.pack_forget()
+
+    def _sync_method_frame(self) -> None:
+        self.qr_frame.pack_forget()
+        self.phone_frame.pack_forget()
+        if self._method_var.get() == "phone":
+            self.phone_frame.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+        else:
+            self.qr_frame.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+
+    def _show_login(self, *, show_2fa: bool = False) -> None:
+        self._hide_all_frames()
+        self.login_frame.pack(fill=tk.BOTH, expand=True)
+        self._sync_method_frame()
+        if show_2fa:
+            self.twofa_frame.pack(fill=tk.X, pady=(8, 0))
+
+    def _show_account(self) -> None:
+        self._hide_all_frames()
+        self.account_frame.pack(fill=tk.X)
+
+    def _reset_login_ui(self) -> None:
+        self._code_requested = False
+        self.qr_canvas.delete("all")
+        self.qr_status_lbl.config(text="Нажми «Запустить QR-вход»")
+        self.btn_qr.config(text="Запустить QR-вход", state=tk.NORMAL)
+        self.phone_status_lbl.config(text="")
+        self._code_var.set("")
+        self._password_var.set("")
+        self.code_entry.config(state=tk.DISABLED)
+        self.btn_confirm_code.config(state=tk.DISABLED)
+        self.btn_resend_code.config(state=tk.DISABLED)
+        self.btn_send_code.config(state=tk.NORMAL)
+        self.btn_2fa.config(state=tk.NORMAL)
+
+    def _render_qr(self, url: str) -> None:
+        self.qr_canvas.delete("all")
+        try:
+            import qrcode
+        except ImportError:
+            self.qr_status_lbl.config(
+                text="Не установлен модуль qrcode. Выполни: pip install -r requirements.txt"
+            )
+            return
+        qr = qrcode.QRCode(border=2)
+        qr.add_data(url)
+        qr.make(fit=True)
+        matrix = qr.get_matrix()
+        size = len(matrix)
+        cell = max(2, 244 // size)
+        offset = (260 - cell * size) // 2
+        for row_idx, row in enumerate(matrix):
+            for col_idx, dark in enumerate(row):
+                if dark:
+                    x0 = offset + col_idx * cell
+                    y0 = offset + row_idx * cell
+                    self.qr_canvas.create_rectangle(
+                        x0, y0, x0 + cell, y0 + cell, fill="black", outline="black"
+                    )
+
+    # --- Действия пользователя ---
+    def _check_session(self) -> None:
+        self._reset_login_ui()
+        self._hide_all_frames()
+        self.status_lbl.config(text="Проверяю сессию Telegram…")
+        self._auth.check_session()
+
+    def _confirm_relogin(self) -> None:
+        if not messagebox.askyesno(
+            "Повторный вход",
+            "Текущая сессия на этом компьютере будет заменена новой. Продолжить?",
+            parent=self,
+        ):
+            return
+        self._reset_login_ui()
+        self.status_lbl.config(text="Начинаю новый вход в Telegram…")
+        self._start_qr()
+
+    def _on_method_change(self) -> None:
+        self._auth.cancel_flow()
+        self._reset_login_ui()
+        self._show_login()
+        if self._method_var.get() == "phone":
+            self.status_lbl.config(text="Введи номер телефона и нажми «Отправить код».")
+            self.phone_entry.focus_set()
+        else:
+            self.status_lbl.config(text="Нажми «Запустить QR-вход».")
+
+    def _start_qr(self) -> None:
+        self._method_var.set("qr")
+        self._reset_login_ui()
+        self._show_login()
+        self.qr_status_lbl.config(text="Получаю QR-код…")
+        self.status_lbl.config(text="Запрашиваю QR-код у Telegram…")
+        self._auth.start_qr_login()
+
+    def _request_code(self) -> None:
+        phone = self._phone_var.get().strip()
+        if not phone:
+            messagebox.showwarning(
+                "Пустой номер", "Введи номер телефона в формате +7…", parent=self
+            )
+            self.phone_entry.focus_set()
+            return
+        self._code_requested = False
+        self._code_var.set("")
+        self.code_entry.config(state=tk.DISABLED)
+        self.btn_confirm_code.config(state=tk.DISABLED)
+        self.btn_resend_code.config(state=tk.DISABLED)
+        self.phone_status_lbl.config(text="Отправляю код…")
+        self.status_lbl.config(text="Запрашиваю код подтверждения у Telegram…")
+        self._show_login()
+        self._auth.request_code(phone)
+
+    def _confirm_code(self) -> None:
+        code = self._code_var.get().strip()
+        if not code:
+            self.phone_status_lbl.config(text="Введи код из Telegram.")
+            self.code_entry.focus_set()
+            return
+        self.btn_confirm_code.config(state=tk.DISABLED)
+        self.status_lbl.config(text="Проверяю код…")
+        self._auth.confirm_code(code)
+
+    def _submit_2fa(self) -> None:
+        password = self._password_var.get()
+        if not password:
+            self.status_lbl.config(text="Введи облачный пароль 2FA.")
+            self.password_entry.focus_set()
+            return
+        self._password_var.set("")
+        self.btn_2fa.config(state=tk.DISABLED)
+        self.status_lbl.config(text="Проверяю пароль 2FA…")
+        self._auth.submit_password(password)
+
+    # --- События фонового контроллера ---
+    def _poll_events(self) -> None:
+        if self._closed:
+            return
+        try:
+            while True:
+                kind, payload = self._events.get_nowait()
+                self._handle_event(kind, payload)
+                if self._closed:
+                    return
+        except queue.Empty:
+            pass
+        self._poll_job = self.after(self.POLL_MS, self._poll_events)
+
+    def _handle_event(self, kind: str, payload: Any) -> None:
+        if kind == "status":
+            self.status_lbl.config(text=str(payload or ""))
+        elif kind == "session_ok":
+            info = payload or {}
+            session_name = self._cfg.session_path.name + ".session"
+            self.status_lbl.config(text="✅ Вход в Telegram уже выполнен.")
+            self.account_lbl.config(
+                text=(
+                    f"Аккаунт: {info.get('name', '')} (ID: {info.get('id', '')})\n"
+                    f"Файл сессии: data/{session_name}"
+                )
+            )
+            self._show_account()
+        elif kind == "need_login":
+            reason = str(payload or "")
+            self.status_lbl.config(text=f"Нужен вход в Telegram: {reason}")
+            if self._method_var.get() == "qr":
+                self._start_qr()
+            else:
+                self._show_login()
+                self.phone_entry.focus_set()
+        elif kind == "check_error":
+            self.status_lbl.config(text=f"⚠ {payload}")
+            self._show_login()
+        elif kind == "qr":
+            self._render_qr(str(payload or ""))
+            self.qr_status_lbl.config(text="Отсканируй QR-код в Telegram…")
+            self.btn_qr.config(text="🔄 Обновить QR")
+            self.status_lbl.config(text="Ожидаю подтверждения входа в Telegram…")
+        elif kind == "code_sent":
+            info = payload or {}
+            self._code_requested = True
+            self.phone_status_lbl.config(text=str(info.get("message", "Код отправлен.")))
+            self.status_lbl.config(text="Ожидаю код из Telegram…")
+            self.code_entry.config(state=tk.NORMAL)
+            self.btn_confirm_code.config(state=tk.NORMAL)
+            self.btn_resend_code.config(state=tk.NORMAL)
+            self.code_entry.focus_set()
+        elif kind == "need_2fa":
+            self.status_lbl.config(text="Требуется облачный пароль 2FA.")
+            self._show_login(show_2fa=True)
+            self.btn_2fa.config(state=tk.NORMAL)
+            self._password_var.set("")
+            self.password_entry.focus_set()
+        elif kind == "error":
+            self.status_lbl.config(text=f"❌ {payload}")
+            self.btn_qr.config(state=tk.NORMAL)
+            self.btn_send_code.config(state=tk.NORMAL)
+            self.btn_2fa.config(state=tk.NORMAL)
+            if self._code_requested:
+                self.btn_confirm_code.config(state=tk.NORMAL)
+            elif self._method_var.get() == "phone":
+                self.phone_status_lbl.config(text="Не удалось получить код. Попробуй ещё раз.")
+            elif not self.qr_canvas.find_all():
+                self.qr_status_lbl.config(text="Нажми «Запустить QR-вход» ещё раз.")
+                self.btn_qr.config(text="Запустить QR-вход")
+            if self.twofa_frame.winfo_manager():
+                self.password_entry.focus_set()
+        elif kind == "success":
+            info = payload or {}
+            name = str(info.get("name") or "аккаунт")
+            self.status_lbl.config(text=f"✅ Вход выполнен: {name}")
+            if self._on_success is not None:
+                self._on_success(info)
+            messagebox.showinfo(
+                "Вход выполнен",
+                f"Telegram: вход выполнен.\nАккаунт: {name}\nСессия сохранена в data/.",
+                parent=self,
+            )
+            self._on_close()
+
+    def _on_close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._poll_job is not None:
+            try:
+                self.after_cancel(self._poll_job)
+            except tk.TclError:
+                pass
+            self._poll_job = None
+        auth = getattr(self, "_auth", None)
+        if auth is not None:
+            auth.close()
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+
 class JobRadarApp:
     """Главное окно приложения TG Vacancy Radar."""
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("TG Vacancy Radar v4.5 — Агрегатор вакансий из каналов и чатов")
+        self.root.title("TG Vacancy Radar v5.0 — Агрегатор вакансий из каналов и чатов")
         self.root.geometry("1380x860")
         self.root.minsize(1080, 700)
 
@@ -593,6 +1019,8 @@ class JobRadarApp:
         self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.stop_event = threading.Event()
         self.worker_thread: threading.Thread | None = None
+        self._closing = False
+        self._poll_job: str | None = None
 
         self.profiles: dict[str, dict[str, Any]] = {
             k: dict(v) for k, v in BUILTIN_PROFILES.items()
@@ -605,6 +1033,7 @@ class JobRadarApp:
         self.starred_keys: set[str] = set()
         self.hidden_keys: set[str] = set()
         self.hh_custom_queries: list[dict[str, str]] = []
+        self.run_counter: int = 0
 
         self._build_ui()
         self._load_sources()
@@ -612,7 +1041,7 @@ class JobRadarApp:
         self._load_cached_posts()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.after(120, self._poll_queue)
+        self._poll_job = self.root.after(120, self._poll_queue)
 
     def _build_ui(self) -> None:
         main_pane = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
@@ -697,6 +1126,13 @@ class JobRadarApp:
         ttk.Button(
             util_row, text="🌐 TGStat", width=9, command=lambda: webbrowser.open(TGSTAT_IT_URL)
         ).pack(side=tk.RIGHT)
+
+        self.btn_auth = ttk.Button(
+            act_box,
+            text="🔐 Войти в Telegram (QR или номер)",
+            command=self.open_auth_dialog,
+        )
+        self.btn_auth.pack(fill=tk.X, pady=(0, 6))
 
         self.btn_discover = ttk.Button(
             act_box,
@@ -898,7 +1334,7 @@ class JobRadarApp:
         tree_frame = ttk.Frame(res_pane)
         res_pane.add(tree_frame, weight=3)
 
-        cols = ("status", "score", "date", "source", "matched", "preview")
+        cols = ("status", "score", "date", "run", "source", "matched", "preview")
         self.tree = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="browse")
         self.tree.heading("status", text="Метка")
         self.tree.heading(
@@ -907,6 +1343,7 @@ class JobRadarApp:
         self.tree.heading(
             "date", text="Дата (UTC)", command=self._on_date_heading_click
         )
+        self.tree.heading("run", text="Запуск")
         self.tree.heading("source", text="Источник")
         self.tree.heading("matched", text="Ключи")
         self.tree.heading("preview", text="Краткий текст вакансии")
@@ -914,6 +1351,7 @@ class JobRadarApp:
         self.tree.column("status", width=52, anchor=tk.CENTER, stretch=False)
         self.tree.column("score", width=52, anchor=tk.CENTER, stretch=False)
         self.tree.column("date", width=115, stretch=False)
+        self.tree.column("run", width=92, anchor=tk.CENTER, stretch=False)
         self.tree.column("source", width=165, stretch=False)
         self.tree.column("matched", width=175, stretch=False)
         self.tree.column("preview", width=430, stretch=True)
@@ -949,6 +1387,9 @@ class JobRadarApp:
 
         ttk.Button(bar, text="📊 .CSV", command=self.export_csv).pack(side=tk.RIGHT, padx=2)
         ttk.Button(bar, text="💾 .TXT", command=self.export_txt_for_ai).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(
+            bar, text="💾 .TXT + промпт", command=self.export_txt_with_prompt
+        ).pack(side=tk.RIGHT, padx=2)
         ttk.Button(
             bar,
             text="📋 Скопировать ТОП-35 + Промпт для ИИ",
@@ -1087,6 +1528,8 @@ class JobRadarApp:
         if SETTINGS_FILE.exists():
             try:
                 s = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                if not isinstance(s, dict):
+                    raise TypeError("ожидался JSON-объект настроек")
                 saved_profs = s.get("profiles")
                 if isinstance(saved_profs, dict) and saved_profs:
                     self.profiles.update(saved_profs)
@@ -1110,7 +1553,11 @@ class JobRadarApp:
                 self.hh_custom_queries = normalize_hh_custom_queries(
                     s.get("hh_custom_queries", [])
                 )
-            except (OSError, ValueError) as exc:
+                try:
+                    self.run_counter = max(0, int(s.get("run_counter", 0) or 0))
+                except (TypeError, ValueError):
+                    self.run_counter = 0
+            except (OSError, ValueError, TypeError) as exc:
                 logger.debug("Не удалось прочитать настройки: %s", exc)
         self._refresh_profile_combo()
         self._apply_profile_to_widgets(self.active_profile_name)
@@ -1135,6 +1582,7 @@ class JobRadarApp:
             "starred_keys": list(self.starred_keys),
             "hidden_keys": list(self.hidden_keys)[-3000:],
             "hh_custom_queries": self.hh_custom_queries,
+            "run_counter": self.run_counter,
         }
         try:
             SETTINGS_FILE.write_text(
@@ -1156,13 +1604,19 @@ class JobRadarApp:
         except (OSError, ValueError) as exc:
             logger.debug("Ошибка чтения кэша: %s", exc)
 
-    def _merge_into_cache(self, new_posts: list[dict[str, Any]]) -> int:
-        by_key: dict[str, dict[str, Any]] = {post_uid(p): p for p in self.all_posts}
-        before = len(by_key)
-        for p in new_posts:
-            by_key[post_uid(p)] = p
-        merged = list(by_key.values())
-        merged.sort(key=lambda x: str(x.get("date", "")), reverse=True)
+    def _merge_into_cache(
+        self,
+        new_posts: list[dict[str, Any]],
+        *,
+        run_number: int | None = None,
+        run_at: str | None = None,
+    ) -> int:
+        merged, added = merge_posts_with_run(
+            self.all_posts,
+            new_posts,
+            run_number=run_number,
+            run_at=run_at,
+        )
         self.all_posts = merged
         try:
             CACHE_FILE.write_text(
@@ -1170,7 +1624,7 @@ class JobRadarApp:
             )
         except OSError as exc:
             self._log(f"[Ошибка кэша]: {exc}")
-        return len(by_key) - before
+        return added
 
     def _clear_cache(self) -> None:
         if not messagebox.askyesno("Очистка кэша", "Очистить все скачанные посты из кэша?"):
@@ -1243,8 +1697,25 @@ class JobRadarApp:
         self.hh_custom_queries = normalize_hh_custom_queries(queries)
         self._save_settings()
 
+    def open_auth_dialog(self) -> None:
+        TelegramAuthDialog(
+            self.root,
+            load_env_config(),
+            on_success=self._on_auth_success,
+        )
+
+    def _on_auth_success(self, info: dict[str, Any]) -> None:
+        self._log(f"Telegram: вход выполнен ({info.get('name', 'аккаунт')}).")
+
     def _on_close(self) -> None:
+        self._closing = True
         self.stop_event.set()
+        if self._poll_job is not None:
+            try:
+                self.root.after_cancel(self._poll_job)
+            except tk.TclError:
+                pass
+            self._poll_job = None
         self._normalize_and_save_all()
         self._save_settings()
         self.root.destroy()
@@ -1256,6 +1727,8 @@ class JobRadarApp:
 
     # --- Фоновые задачи Telethon ---
     def _poll_queue(self) -> None:
+        if self._closing:
+            return
         try:
             while True:
                 kind, payload = self.ui_queue.get_nowait()
@@ -1267,10 +1740,21 @@ class JobRadarApp:
                     self.progress["value"] = cur
                     self.prog_lbl.config(text=text)
                 elif kind == "posts_fetched":
-                    added = self._merge_into_cache(payload)
+                    fetched, run_number, run_at = payload
+                    added = self._merge_into_cache(
+                        fetched, run_number=run_number, run_at=run_at
+                    )
                     self.apply_filters()
                     self._set_busy(False)
-                    self.prog_lbl.config(text=f"Готово! +{added} новых (всего {len(self.all_posts)})")
+                    self._log(
+                        f"Запуск #{run_number}: новых {added}, всего в кэше {len(self.all_posts)}."
+                    )
+                    self.prog_lbl.config(
+                        text=(
+                            f"Готово! Запуск #{run_number}: +{added} новых "
+                            f"(всего {len(self.all_posts)})"
+                        )
+                    )
                 elif kind == "discovered_chats":
                     new_chats, moved_from_ch = payload
                     cur_ch = clean_source_lines(self._get_text_widget(self.channels_txt))
@@ -1288,15 +1772,21 @@ class JobRadarApp:
                     self.prog_lbl.config(text="Готов к работе")
                 elif kind == "auth_error":
                     self._set_busy(False)
-                    messagebox.showwarning("Нужна сессия Telegram", str(payload))
+                    if messagebox.askyesno(
+                        "Нужна авторизация Telegram",
+                        f"{payload}\n\nОткрыть окно входа в Telegram (QR-код или номер)?",
+                    ):
+                        self.open_auth_dialog()
                 elif kind == "flood_wait":
                     messagebox.showwarning("Ограничение Telegram (FloodWait)", str(payload))
         except queue.Empty:
             pass
-        self.root.after(120, self._poll_queue)
+        if not self._closing:
+            self._poll_job = self.root.after(120, self._poll_queue)
 
     def _set_busy(self, busy: bool) -> None:
         st = tk.DISABLED if busy else tk.NORMAL
+        self.btn_auth.config(state=st)
         self.btn_run_ch.config(state=st)
         self.btn_run_grp.config(state=st)
         self.btn_run_both.config(state=st)
@@ -1361,6 +1851,11 @@ class JobRadarApp:
             messagebox.showinfo("Пустой список", "Нет источников для выбранного режима.")
             return
 
+        self.run_counter += 1
+        run_number = self.run_counter
+        run_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+        self._save_settings()
+        self._log(f"Запуск #{run_number}: старт сбора.")
         self.stop_event.clear()
         self._set_busy(True)
         self.progress["value"] = 0
@@ -1368,7 +1863,7 @@ class JobRadarApp:
         async def _job() -> None:
             svc = self._make_service()
             fetched = await svc.fetch_sources(tasks)
-            self.ui_queue.put(("posts_fetched", fetched))
+            self.ui_queue.put(("posts_fetched", (fetched, run_number, run_at)))
             if svc.last_flood_wait:
                 self.ui_queue.put(("flood_wait", svc.last_flood_wait))
 
@@ -1456,11 +1951,12 @@ class JobRadarApp:
             badge = self._status_badge(p["_key"])
             sc_str = f"🔥 {p['_score']}" if p["_score"] >= 8 else str(p["_score"])
             src_disp = p["source"] if p.get("kind") == "Канал" else f"💬 {p['source']}"
+            run_label = format_run_badge(p)
             self.tree.insert(
                 "",
                 tk.END,
                 iid=str(i),
-                values=(badge, sc_str, p["date"], src_disp, p["matched"], preview),
+                values=(badge, sc_str, p["date"], run_label, src_disp, p["matched"], preview),
             )
         self.count_lbl.config(
             text=f"Найдено: {len(self.filtered_posts)} (в кэше: {len(self.all_posts)})"
@@ -1480,10 +1976,15 @@ class JobRadarApp:
 
             self.url_var.set(post.get("url", ""))
             self.detail_txt.delete("1.0", tk.END)
+            run_label = format_run_badge(post)
+            run_line = f"Добавлено: запуск {run_label}\n" if run_label else ""
             header = (
                 f"Источник: {post['source']} ({post.get('kind', '')}) | "
                 f"Дата: {post['date']} | Балл пользы: {post['_score']}\n"
-                f"Ссылка: {post.get('url', '')}\n" + ("-" * 72) + "\n\n"
+                f"Ссылка: {post.get('url', '')}\n"
+                + run_line
+                + ("-" * 72)
+                + "\n\n"
             )
             self.detail_txt.insert("1.0", header + str(post["text"]))
 
@@ -1551,11 +2052,7 @@ class JobRadarApp:
             return
         top_chunk = self.filtered_posts[:35]
         prompt_lines = self._load_ai_prompt_header()
-        for i, p in enumerate(top_chunk, 1):
-            prompt_lines.append(
-                f"\n### [{i}] Балл:{p['_score']} | {p['source']} ({p.get('kind')}) | {p['date']} | {p.get('url', '')}\n{p['text']}"
-            )
-        bundle = "\n".join(prompt_lines)
+        bundle = build_ai_prompt_text(prompt_lines, top_chunk)
         self.root.clipboard_clear()
         self.root.clipboard_append(bundle)
         self._log(f"Скопировано ТОП-{len(top_chunk)} вакансий с промптом для ИИ!")
@@ -1563,6 +2060,37 @@ class JobRadarApp:
             "Скопировано в буфер",
             f"ТОП-{len(top_chunk)} вакансий + готовый промпт скопированы!\n"
             "Теперь просто нажми Ctrl+V в чат с ИИ.",
+        )
+
+    def export_txt_with_prompt(self) -> None:
+        if not self.filtered_posts:
+            messagebox.showinfo("Нет данных", "В выборке пусто.")
+            return
+        prompt_lines = self._load_ai_prompt_header()
+        prompt_lines.extend(
+            [
+                f"Профиль: {self.active_profile_name} | Найдено: {len(self.filtered_posts)}",
+                "=" * 72,
+            ]
+        )
+        content = build_ai_prompt_text(prompt_lines, self.filtered_posts)
+        try:
+            EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+            path = build_export_path(EXPORTS_DIR, ".txt", prefix="tg_vacancies_ai")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+        except OSError as exc:
+            self._log(f"Не удалось сохранить TXT с промптом: {exc}")
+            messagebox.showerror(
+                "Ошибка сохранения", f"Не удалось сохранить TXT с промптом:\n{exc}"
+            )
+            return
+        self._log(
+            f"Сохранено в TXT с промптом: {len(self.filtered_posts)} шт. → {path}"
+        )
+        messagebox.showinfo(
+            "Сохранено",
+            f"TXT с промптом для ИИ сохранён в папку exports:\n{path}",
         )
 
     def export_txt_for_ai(self) -> None:
