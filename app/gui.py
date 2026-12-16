@@ -6,6 +6,7 @@ import asyncio
 import ctypes
 import json
 import logging
+import os
 import queue
 import re
 import sys
@@ -1666,8 +1667,11 @@ class JobRadarApp:
         )
 
         ttk.Button(bar, text="📤 Экспорт...", command=self.open_export_dialog).pack(
-            side=tk.RIGHT, padx=4
+            side=tk.RIGHT, padx=(4, 0)
         )
+        ttk.Button(
+            bar, text="📂 Папка exports", command=self.open_exports_folder
+        ).pack(side=tk.RIGHT, padx=(4, 0))
 
         self.url_var = tk.StringVar(value="")
         self.detail_txt = scrolledtext.ScrolledText(
@@ -2318,6 +2322,19 @@ class JobRadarApp:
             "- Выпиши только реально подходящие вакансии, объясни почему подходят и предложи короткий живой отклик.",
             "=" * 72,
         ]
+
+    def open_exports_folder(self) -> None:
+        try:
+            EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+            if hasattr(os, "startfile"):
+                os.startfile(str(EXPORTS_DIR))
+            else:
+                webbrowser.open(EXPORTS_DIR.resolve().as_uri())
+        except OSError as exc:
+            self._log(f"Не удалось открыть папку exports: {exc}")
+            messagebox.showerror(
+                "Ошибка", f"Не удалось открыть папку exports:\n{exc}"
+            )
 
     def open_export_dialog(self) -> None:
         if not self.filtered_posts:
