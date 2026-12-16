@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import csv
 import ctypes
 import json
 import logging
@@ -36,7 +35,14 @@ from app.config import (
     load_env_config,
     normalize_hh_custom_queries,
 )
-from app.export_utils import build_ai_prompt_text, build_export_path
+from app.export_utils import (
+    build_csv_text,
+    build_export_path,
+    build_plain_txt,
+    build_prompt_export_text,
+    collect_export_runs,
+    select_posts_for_export,
+)
 from app.filtering import FilterParams, filter_and_rank_posts
 from app.parser_utils import clean_source_lines, parse_exported_txt_posts
 from app.run_utils import format_run_badge, merge_posts_with_run
@@ -1006,6 +1012,280 @@ class TelegramAuthDialog(tk.Toplevel):
         self.destroy()
 
 
+class ExportDialog(tk.Toplevel):
+    """Единое окно выгрузки: запуск, количество, формат, промпт и назначение."""
+
+    def __init__(self, parent: tk.Tk, posts: list[dict[str, Any]]) -> None:
+        super().__init__(parent)
+        self.title("Экспорт вакансий")
+        self.geometry("590x490")
+        self.minsize(550, 460)
+        self.transient(parent)
+        self._posts = posts
+        self.result: dict[str, Any] | None = None
+
+        runs, unmarked = collect_export_runs(posts)
+        self._run_keys: list[int | str | None] = [None]
+        run_values = [f"Все запуски ({len(posts)} шт.)"]
+        for run in runs:
+            self._run_keys.append(int(run["number"]))
+            run_values.append(f"{run['label']} — {run['count']} шт.")
+        if unmarked:
+            self._run_keys.append("unmarked")
+            run_values.append(f"Без метки запуска — {unmarked} шт.")
+
+        self._run_var = tk.StringVar(value=run_values[0])
+        self._count_mode = tk.StringVar(value="all")
+        self._limit_var = tk.StringVar(value="35")
+        self._format_var = tk.StringVar(value="txt")
+        self._prompt_var = tk.BooleanVar(value=False)
+        self._dest_var = tk.StringVar(value="file")
+
+        self._build_ui(run_values, len(posts))
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.bind("<Escape>", lambda _e: self._cancel())
+        self._sync_limit_entry()
+        self._sync_prompt_state()
+        self._update_preview()
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    def _build_ui(self, run_values: list[str], total: int) -> None:
+        wrap = ttk.Frame(self, padding=12)
+        wrap.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(
+            wrap,
+            text=(
+                f"Текущая выборка после фильтров: {total} шт. "
+                "Выбери, что и в каком виде выгрузить."
+            ),
+            wraplength=550,
+            justify=tk.LEFT,
+        ).pack(fill=tk.X, pady=(0, 8))
+
+        run_frame = ttk.LabelFrame(wrap, text="Запуск сбора", padding=6)
+        run_frame.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(run_frame, text="Какой запуск:").pack(side=tk.LEFT)
+        self.run_cb = ttk.Combobox(
+            run_frame,
+            textvariable=self._run_var,
+            values=run_values,
+            state="readonly",
+            width=42,
+        )
+        self.run_cb.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
+        self.run_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_preview())
+
+        count_frame = ttk.LabelFrame(wrap, text="Количество вакансий", padding=6)
+        count_frame.pack(fill=tk.X, pady=(0, 6))
+        ttk.Radiobutton(
+            count_frame,
+            text=f"Все, что отображается через фильтры ({total} шт.)",
+            variable=self._count_mode,
+            value="all",
+            command=self._sync_limit_entry,
+        ).pack(anchor=tk.W)
+        limit_row = ttk.Frame(count_frame)
+        limit_row.pack(fill=tk.X, pady=(4, 0))
+        ttk.Radiobutton(
+            limit_row,
+            text="Первые",
+            variable=self._count_mode,
+            value="limit",
+            command=self._on_limit_mode,
+        ).pack(side=tk.LEFT)
+        self.limit_entry = ttk.Entry(limit_row, textvariable=self._limit_var, width=6)
+        self.limit_entry.pack(side=tk.LEFT, padx=(6, 4))
+        ttk.Label(limit_row, text="шт. (напиши своё число, например 30–50)").pack(
+            side=tk.LEFT
+        )
+        self._limit_var.trace_add("write", lambda *_a: self._update_preview())
+
+        fmt_frame = ttk.LabelFrame(wrap, text="Формат и состав", padding=6)
+        fmt_frame.pack(fill=tk.X, pady=(0, 6))
+        fmt_row = ttk.Frame(fmt_frame)
+        fmt_row.pack(fill=tk.X)
+        ttk.Radiobutton(
+            fmt_row,
+            text="TXT (текст для ИИ)",
+            variable=self._format_var,
+            value="txt",
+            command=self._on_format_change,
+        ).pack(side=tk.LEFT, padx=(0, 16))
+        ttk.Radiobutton(
+            fmt_row,
+            text="CSV (таблица для Excel)",
+            variable=self._format_var,
+            value="csv",
+            command=self._on_format_change,
+        ).pack(side=tk.LEFT)
+        self.prompt_chk = ttk.Checkbutton(
+            fmt_frame,
+            text="Добавить промпт для ИИ (только для TXT)",
+            variable=self._prompt_var,
+            command=self._update_preview,
+        )
+        self.prompt_chk.pack(anchor=tk.W, pady=(6, 0))
+
+        dest_frame = ttk.LabelFrame(wrap, text="Куда", padding=6)
+        dest_frame.pack(fill=tk.X, pady=(0, 6))
+        ttk.Radiobutton(
+            dest_frame,
+            text="Сохранить файл в exports/",
+            variable=self._dest_var,
+            value="file",
+            command=self._update_preview,
+        ).pack(side=tk.LEFT, padx=(0, 16))
+        ttk.Radiobutton(
+            dest_frame,
+            text="Скопировать в буфер обмена",
+            variable=self._dest_var,
+            value="clipboard",
+            command=self._update_preview,
+        ).pack(side=tk.LEFT)
+
+        self.preview_lbl = ttk.Label(
+            wrap,
+            text="",
+            wraplength=550,
+            justify=tk.LEFT,
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.preview_lbl.pack(fill=tk.X, pady=(4, 8))
+
+        btns = ttk.Frame(wrap)
+        btns.pack(fill=tk.X, pady=(8, 0))
+        self.btn_export = ttk.Button(btns, text="💾 Сохранить", command=self._submit)
+        self.btn_export.pack(side=tk.RIGHT)
+        ttk.Button(btns, text="Отмена", command=self._cancel).pack(
+            side=tk.RIGHT, padx=(0, 6)
+        )
+
+    def _sync_limit_entry(self) -> None:
+        if self._count_mode.get() == "limit":
+            self.limit_entry.config(state=tk.NORMAL)
+        else:
+            self.limit_entry.config(state=tk.DISABLED)
+        self._update_preview()
+
+    def _on_limit_mode(self) -> None:
+        self.limit_entry.config(state=tk.NORMAL)
+        self.limit_entry.focus_set()
+        self.limit_entry.selection_clear()
+        self.limit_entry.selection_range(0, tk.END)
+        self._update_preview()
+
+    def _sync_prompt_state(self) -> None:
+        if self._format_var.get() == "csv":
+            if self._prompt_var.get():
+                self._prompt_var.set(False)
+            self.prompt_chk.config(state=tk.DISABLED)
+        else:
+            self.prompt_chk.config(state=tk.NORMAL)
+
+    def _on_format_change(self) -> None:
+        self._sync_prompt_state()
+        self._update_preview()
+
+    def _current_run_key(self) -> int | str | None:
+        idx = self.run_cb.current()
+        if 0 <= idx < len(self._run_keys):
+            return self._run_keys[idx]
+        return None
+
+    def _compute_selected(self) -> list[dict[str, Any]] | None:
+        limit: int | None = None
+        if self._count_mode.get() == "limit":
+            raw = self._limit_var.get().strip()
+            try:
+                limit = int(raw)
+            except ValueError:
+                return None
+            if limit <= 0:
+                return None
+        return select_posts_for_export(
+            self._posts, run_key=self._current_run_key(), limit=limit
+        )
+
+    def _update_preview(self) -> None:
+        if not hasattr(self, "preview_lbl"):
+            return
+        self.btn_export.config(
+            text="📋 Скопировать"
+            if self._dest_var.get() == "clipboard"
+            else "💾 Сохранить"
+        )
+        selected = self._compute_selected()
+        if selected is None:
+            self.preview_lbl.config(
+                text="⚠ Укажи целое положительное число вакансий (например, 40)."
+            )
+            return
+        pool = select_posts_for_export(
+            self._posts, run_key=self._current_run_key(), limit=None
+        )
+        fmt = self._format_var.get()
+        if fmt == "csv":
+            fmt_label = "CSV"
+        elif self._prompt_var.get():
+            fmt_label = "TXT + промпт"
+        else:
+            fmt_label = "TXT"
+        dest_label = (
+            "в буфер обмена"
+            if self._dest_var.get() == "clipboard"
+            else "в файл exports/"
+        )
+        if not selected:
+            self.preview_lbl.config(
+                text=f"В выбранном запуске нет вакансий (всего в выборке {len(self._posts)})."
+            )
+        else:
+            self.preview_lbl.config(
+                text=(
+                    f"К выгрузке: {len(selected)} шт. из {len(pool)} в выбранном запуске "
+                    f"(всего в выборке {len(self._posts)}).\n"
+                    f"Формат: {fmt_label} · {dest_label}"
+                )
+            )
+
+    def _submit(self) -> None:
+        selected = self._compute_selected()
+        if selected is None:
+            messagebox.showwarning(
+                "Неверное количество",
+                "Укажи целое положительное число вакансий.",
+                parent=self,
+            )
+            self.limit_entry.focus_set()
+            return
+        if not selected:
+            messagebox.showwarning(
+                "Пусто",
+                "В выбранном запуске нет вакансий для выгрузки.",
+                parent=self,
+            )
+            return
+        fmt = self._format_var.get()
+        self.result = {
+            "posts": selected,
+            "format": fmt,
+            "with_prompt": fmt == "txt" and self._prompt_var.get(),
+            "destination": self._dest_var.get(),
+        }
+        self._cancel()
+
+    def _cancel(self) -> None:
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+
 class JobRadarApp:
     """Главное окно приложения TG Vacancy Radar."""
 
@@ -1385,16 +1665,9 @@ class JobRadarApp:
             side=tk.LEFT, padx=(6, 2)
         )
 
-        ttk.Button(bar, text="📊 .CSV", command=self.export_csv).pack(side=tk.RIGHT, padx=2)
-        ttk.Button(bar, text="💾 .TXT", command=self.export_txt_for_ai).pack(side=tk.RIGHT, padx=2)
-        ttk.Button(
-            bar, text="💾 .TXT + промпт", command=self.export_txt_with_prompt
-        ).pack(side=tk.RIGHT, padx=2)
-        ttk.Button(
-            bar,
-            text="📋 Скопировать ТОП-35 + Промпт для ИИ",
-            command=self.copy_ai_prompt_bundle,
-        ).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(bar, text="📤 Экспорт...", command=self.open_export_dialog).pack(
+            side=tk.RIGHT, padx=4
+        )
 
         self.url_var = tk.StringVar(value="")
         self.detail_txt = scrolledtext.ScrolledText(
@@ -2046,104 +2319,72 @@ class JobRadarApp:
             "=" * 72,
         ]
 
-    def copy_ai_prompt_bundle(self) -> None:
-        if not self.filtered_posts:
-            messagebox.showinfo("Пусто", "В текущей выборке нет вакансий.")
-            return
-        top_chunk = self.filtered_posts[:35]
-        prompt_lines = self._load_ai_prompt_header()
-        bundle = build_ai_prompt_text(prompt_lines, top_chunk)
-        self.root.clipboard_clear()
-        self.root.clipboard_append(bundle)
-        self._log(f"Скопировано ТОП-{len(top_chunk)} вакансий с промптом для ИИ!")
-        messagebox.showinfo(
-            "Скопировано в буфер",
-            f"ТОП-{len(top_chunk)} вакансий + готовый промпт скопированы!\n"
-            "Теперь просто нажми Ctrl+V в чат с ИИ.",
-        )
-
-    def export_txt_with_prompt(self) -> None:
+    def open_export_dialog(self) -> None:
         if not self.filtered_posts:
             messagebox.showinfo("Нет данных", "В выборке пусто.")
             return
-        prompt_lines = self._load_ai_prompt_header()
-        prompt_lines.extend(
-            [
-                f"Профиль: {self.active_profile_name} | Найдено: {len(self.filtered_posts)}",
-                "=" * 72,
-            ]
-        )
-        content = build_ai_prompt_text(prompt_lines, self.filtered_posts)
+        dialog = ExportDialog(self.root, self.filtered_posts)
+        self.root.wait_window(dialog)
+        if dialog.result is None:
+            return
+        self._perform_export(dialog.result)
+
+    def _perform_export(self, options: dict[str, Any]) -> None:
+        posts: list[dict[str, Any]] = options["posts"]
+        fmt = options["format"]
+        with_prompt = bool(options.get("with_prompt")) and fmt == "txt"
+        destination = options["destination"]
+
+        if fmt == "csv":
+            content = build_csv_text(posts, self.starred_keys)
+            ext = ".csv"
+            prefix = "tg_vacancies"
+            encoding = "utf-8-sig"
+            label = "CSV"
+        elif with_prompt:
+            prompt_lines = self._load_ai_prompt_header()
+            content = build_prompt_export_text(
+                prompt_lines, posts, self.active_profile_name
+            )
+            ext = ".txt"
+            prefix = "tg_vacancies_ai"
+            encoding = "utf-8"
+            label = "TXT с промптом"
+        else:
+            content = build_plain_txt(posts, self.active_profile_name)
+            ext = ".txt"
+            prefix = "tg_vacancies"
+            encoding = "utf-8"
+            label = "TXT"
+
+        if destination == "clipboard":
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(content)
+            except tk.TclError as exc:
+                self._log(f"Не удалось скопировать в буфер: {exc}")
+                messagebox.showerror(
+                    "Ошибка буфера", f"Не удалось скопировать в буфер:\n{exc}"
+                )
+                return
+            self._log(f"Скопировано в буфер ({label}): {len(posts)} шт.")
+            messagebox.showinfo(
+                "Скопировано в буфер",
+                f"Скопировано {len(posts)} шт. ({label}).\n"
+                "Теперь можно вставить в чат с ИИ или документ.",
+            )
+            return
+
         try:
             EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
-            path = build_export_path(EXPORTS_DIR, ".txt", prefix="tg_vacancies_ai")
-            with open(path, "w", encoding="utf-8") as f:
+            path = build_export_path(EXPORTS_DIR, ext, prefix=prefix)
+            with open(path, "w", encoding=encoding, newline="") as f:
                 f.write(content)
         except OSError as exc:
-            self._log(f"Не удалось сохранить TXT с промптом: {exc}")
+            self._log(f"Не удалось сохранить {label}: {exc}")
             messagebox.showerror(
-                "Ошибка сохранения", f"Не удалось сохранить TXT с промптом:\n{exc}"
+                "Ошибка сохранения", f"Не удалось сохранить {label}:\n{exc}"
             )
             return
-        self._log(
-            f"Сохранено в TXT с промптом: {len(self.filtered_posts)} шт. → {path}"
-        )
-        messagebox.showinfo(
-            "Сохранено",
-            f"TXT с промптом для ИИ сохранён в папку exports:\n{path}",
-        )
-
-    def export_txt_for_ai(self) -> None:
-        if not self.filtered_posts:
-            messagebox.showinfo("Нет данных", "В выборке пусто.")
-            return
-        lines = [
-            f"Профиль: {self.active_profile_name} | Найдено: {len(self.filtered_posts)}",
-            "=" * 72,
-        ]
-        for i, p in enumerate(self.filtered_posts, 1):
-            lines.append(
-                f"\n### [{i}] Балл:{p['_score']} | {p['source']} | {p['date']} | {p.get('url', '')}\n{p['text']}\n"
-            )
-        try:
-            EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
-            path = build_export_path(EXPORTS_DIR, ".txt")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines))
-        except OSError as exc:
-            self._log(f"Не удалось сохранить TXT: {exc}")
-            messagebox.showerror("Ошибка сохранения", f"Не удалось сохранить TXT:\n{exc}")
-            return
-        self._log(f"Сохранено в TXT: {len(self.filtered_posts)} шт. → {path}")
-        messagebox.showinfo("Сохранено", f"TXT сохранён в папку exports:\n{path}")
-
-    def export_csv(self) -> None:
-        if not self.filtered_posts:
-            return
-        try:
-            EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
-            path = build_export_path(EXPORTS_DIR, ".csv")
-            with open(path, "w", newline="", encoding="utf-8-sig") as f:
-                w = csv.writer(f, delimiter=";")
-                w.writerow(["Избранное", "Балл", "Дата", "Тип", "Источник", "Ключи", "Ссылка", "Текст"])
-                for p in self.filtered_posts:
-                    clean = re.sub(r"[\r\n]+", " ", str(p["text"]))
-                    star = "Да" if p["_key"] in self.starred_keys else ""
-                    w.writerow(
-                        [
-                            star,
-                            p["_score"],
-                            p["date"],
-                            p.get("kind", ""),
-                            p["source"],
-                            p["matched"],
-                            p.get("url", ""),
-                            clean,
-                        ]
-                    )
-        except OSError as exc:
-            self._log(f"Не удалось сохранить CSV: {exc}")
-            messagebox.showerror("Ошибка сохранения", f"Не удалось сохранить CSV:\n{exc}")
-            return
-        self._log(f"Сохранено в CSV: {len(self.filtered_posts)} шт. → {path}")
-        messagebox.showinfo("Сохранено", f"CSV сохранён в папку exports:\n{path}")
+        self._log(f"Сохранено ({label}): {len(posts)} шт. → {path}")
+        messagebox.showinfo("Сохранено", f"{label}: {len(posts)} шт.\nФайл: {path}")
