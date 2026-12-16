@@ -9,7 +9,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from app.config import normalize_hh_custom_queries, read_env_dict
-from app.filtering import FilterParams, calc_fit_score, filter_and_rank_posts
+from app.filtering import (
+    FilterParams,
+    calc_fit_score,
+    filter_and_rank_posts,
+    is_ad_or_non_vacancy,
+    normalize_text,
+)
 from app.parser_utils import (
     clean_source_lines,
     extract_hidden_urls,
@@ -109,7 +115,7 @@ class TestTgVacancyRadar(unittest.TestCase):
         )
         res = filter_and_rank_posts(sample_posts, params)
         self.assertEqual(len(res), 1)
-        self.assertEqual(res[0]["url"], "https://t.me/ch1/3")
+        self.assertEqual(res[0]["url"], "https://t.me/ch2/99")
 
     def test_sort_modes_date_score_and_fresh(self) -> None:
         posts = [
@@ -193,6 +199,142 @@ class TestTgVacancyRadar(unittest.TestCase):
             [p["url"] for p in res],
             ["https://t.me/old/2", "https://t.me/new/2"],
         )
+
+    def test_keyword_matching_normalizes_and_respects_word_boundaries(self) -> None:
+        self.assertEqual(normalize_text("Ёлка —  Тест"), "елка - тест")
+        posts = [
+            {
+                "date": "2026-12-15 10:00",
+                "source": "@ch",
+                "kind": "Канал",
+                "url": "https://t.me/ch/1",
+                "text": "Наш email: hr@example.com, работа в России",
+            },
+            {
+                "date": "2026-12-15 11:00",
+                "source": "@ch",
+                "kind": "Канал",
+                "url": "https://t.me/ch/2",
+                "text": "Ищем AI-агента и ИИ-разработчика",
+            },
+        ]
+        res = filter_and_rank_posts(
+            posts,
+            FilterParams(
+                use_keywords=True,
+                smart_antispam=False,
+                deduplicate=False,
+                plus_raw="ai, ии",
+                minus_raw="",
+            ),
+        )
+        self.assertEqual([p["url"] for p in res], ["https://t.me/ch/2"])
+        self.assertEqual(res[0]["matched"], "ai, ии")
+
+    def test_minus_keywords_ignore_negation_and_growth_context(self) -> None:
+        posts = [
+            {
+                "date": "2026-12-15 10:00",
+                "source": "@ch",
+                "kind": "Канал",
+                "url": "https://t.me/ch/1",
+                "text": (
+                    "Вакансия Junior Python: рост до middle, "
+                    "ментор senior, без senior-нагрузки, удалённо"
+                ),
+            },
+            {
+                "date": "2026-12-15 11:00",
+                "source": "@ch",
+                "kind": "Канал",
+                "url": "https://t.me/ch/2",
+                "text": "Вакансия Senior Python-разработчик, удалённо",
+            },
+        ]
+        res = filter_and_rank_posts(
+            posts,
+            FilterParams(
+                use_keywords=True,
+                smart_antispam=False,
+                deduplicate=False,
+                plus_raw="python",
+                minus_raw="senior, middle",
+            ),
+        )
+        self.assertEqual([p["url"] for p in res], ["https://t.me/ch/1"])
+
+    def test_smart_antispam_accepts_short_vacancies_and_rejects_news(self) -> None:
+        self.assertFalse(
+            is_ad_or_non_vacancy("Junior Python-разработчик, удалённо, @hrteam")
+        )
+        self.assertFalse(
+            is_ad_or_non_vacancy("Python-разработчик, удалённо, 80 000 ₽")
+        )
+        self.assertTrue(is_ad_or_non_vacancy("Python, @hrteam"))
+        self.assertTrue(
+            is_ad_or_non_vacancy(
+                "Новость: NVIDIA выпустила новый мобильный чип для LLM и Python."
+            )
+        )
+
+    def test_smart_antispam_checks_bot_start_links_context(self) -> None:
+        promo = "Вакансия! Переходи в бота: https://t.me/job_bot?start=123"
+        self.assertTrue(is_ad_or_non_vacancy(promo))
+
+        detailed = (
+            "Вакансия Python-разработчик, удалённо. Обязанности: парсить сайты. "
+            "Требования: Python. Отклик через бот: https://t.me/job_bot?start=123"
+        )
+        self.assertFalse(is_ad_or_non_vacancy(detailed))
+
+        promo_with_details = (
+            "Вакансия! Бесплатный курс, обязанности и требования, "
+            "бот: https://t.me/job_bot?start=1"
+        )
+        self.assertTrue(is_ad_or_non_vacancy(promo_with_details))
+
+    def test_dedup_ignores_noise_and_prefers_starred_or_newer(self) -> None:
+        noisy = (
+            "Вакансия Junior Python, удалённо\n"
+            "#вакансия #python\n"
+            "Подписывайтесь на канал с вакансиями!"
+        )
+        clean = "Вакансия Junior Python, удаленно"
+        self.assertEqual(fingerprint_text(noisy), fingerprint_text(clean))
+
+        old = {
+            "date": "2026-12-15 10:00",
+            "source": "@ch",
+            "kind": "Канал",
+            "url": "https://t.me/ch/1",
+            "text": "Вакансия Junior Python, удалённо",
+        }
+        new = {
+            "date": "2026-12-16 10:00",
+            "source": "@ch",
+            "kind": "Канал",
+            "url": "https://t.me/ch/2",
+            "text": "Вакансия Junior Python, удалённо",
+        }
+        base = {
+            "use_keywords": False,
+            "smart_antispam": False,
+            "deduplicate": True,
+        }
+        fresher = filter_and_rank_posts(
+            [old, new], FilterParams(sort_mode="score", **base)
+        )
+        self.assertEqual([p["url"] for p in fresher], ["https://t.me/ch/2"])
+
+        starred = filter_and_rank_posts(
+            [old, new],
+            FilterParams(
+                sort_mode="score",
+                starred_keys={"https://t.me/ch/1"},
+                **base,
+            ),
+        )
+        self.assertEqual([p["url"] for p in starred], ["https://t.me/ch/1"])
 
     def test_read_env_dict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

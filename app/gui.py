@@ -1749,8 +1749,11 @@ class JobRadarApp:
             self.apply_filters()
 
     def _reset_builtin_profiles(self) -> None:
-        for k, v in BUILTIN_PROFILES.items():
-            self.profiles[k] = dict(v)
+        custom_profiles = {
+            k: v for k, v in self.profiles.items() if k not in BUILTIN_PROFILES
+        }
+        self.profiles = {k: dict(v) for k, v in BUILTIN_PROFILES.items()}
+        self.profiles.update(custom_profiles)
         self._refresh_profile_combo()
         self._apply_profile_to_widgets(self.active_profile_name)
         self._save_settings()

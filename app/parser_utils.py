@@ -103,11 +103,34 @@ def build_post_url(chat_obj: Any, msg_id: int) -> str:
     return f"https://t.me/c/{cid}/{msg_id}" if cid else ""
 
 
+_HASHTAG_TOKEN_RE = re.compile(r"#[a-zа-яё0-9_]+", re.IGNORECASE)
+_ALNUM_RE = re.compile(r"[a-zа-яё0-9]")
+_BOILERPLATE_LINE_RE = re.compile(
+    r"(?:подпис\w*\s+на|прислать\s+ваканс|разместить\s+ваканс"
+    r"|опубликовать\s+ваканс|больше\s+вакансий|канал\s+с\s+ваканси"
+    r"|бот\s+для\s+размещения)",
+    re.IGNORECASE,
+)
+
+
+def _is_noise_line(line: str) -> bool:
+    stripped = _HASHTAG_TOKEN_RE.sub("", line)
+    if _ALNUM_RE.search(stripped) is None:
+        return True
+    return len(line) < 180 and _BOILERPLATE_LINE_RE.search(line) is not None
+
+
 def fingerprint_text(text: str) -> str:
     """Строит нормализованный отпечаток текста для отсечения репостов-дублей."""
-    body = text.split("[Вшитые ссылки]:", 1)[0]
-    norm = re.sub(r"\W+", "", body.lower())
-    return norm[:150]
+    body = text.split("[Вшитые ссылки]:", 1)[0].lower().replace("ё", "е")
+    lines = [
+        clean
+        for raw_line in body.splitlines()
+        if (clean := raw_line.strip()) and not _is_noise_line(clean)
+    ]
+    cleaned = "\n".join(lines) if lines else body
+    norm = re.sub(r"\W+", "", cleaned)
+    return norm[:260]
 
 
 def post_uid(post: dict[str, Any]) -> str:
