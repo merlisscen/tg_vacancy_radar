@@ -34,5 +34,5 @@ python -m ruff check .                           # no ruff config; defaults appl
 - Dates are stored as naive UTC strings `YYYY-MM-DD HH:MM`; sorting uses lexicographic order.
 - Экспорт `.txt`/`.csv` пишется без диалога в `exports/` (gitignored), имя `tg_vacancies_YYYY-MM-DD_HH-MM-SS`, при совпадении — суффикс `_2`, `_3`.
 - Treeview row `iid` is the index into `filtered_posts`; handlers convert the selection to `int(iid)`, so displayed rows and `filtered_posts` must stay in sync.
-- `data/radar_settings.json` autosaves from many UI actions, including `apply_filters`; update load and save together when changing persisted fields. Custom HH queries are stored there as `hh_custom_queries`.
+- `data/radar_settings.json` autosaves from many UI actions, including `apply_filters`; update load and save together when changing persisted fields. The full HH query list (built-in and custom, editable/deletable) is stored as `hh_queries`; legacy `hh_custom_queries` is still read for migration.
 - User-facing text, logs, prompts, and README are Russian; preserve Russian strings and style.

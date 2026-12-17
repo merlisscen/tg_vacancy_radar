@@ -34,6 +34,7 @@ from app.config import (
     TGSTAT_IT_URL,
     AppEnvConfig,
     load_env_config,
+    merge_hh_queries,
     normalize_hh_custom_queries,
 )
 from app.export_utils import (
@@ -97,58 +98,90 @@ def enable_ru_hotkeys(root: tk.Tk) -> None:
 
 HH_DEFAULT_QUERIES: list[tuple[str, str]] = [
     (
-        "Вайбкодинг и ИИ-агенты (Claude Code / Cursor)",
-        ('("Claude Code" OR Cursor OR вайбкод* OR vibecod* OR Windsurf OR OpenCode) '
-        'NOT NAME:(продаж* OR менеджер OR маркетолог OR дизайнер OR SMM OR копирайтер '
-        'OR ассистент OR помощник OR руководитель OR директор OR РОП OR бухгалтер '
-        'OR рекрутер OR SEO OR Senior OR Lead OR Middle)'),
+        "Вайбкодинг и ИИ-агенты (Claude Code / Cursor / Codex)",
+        (
+            '("Claude Code" OR Cursor OR Codex OR Windsurf OR OpenCode OR Antigravity '
+            'OR Cline OR вайбкод* OR vibecod* OR "vibe coding" OR "вайб-кодер" '
+            'OR "вайб-кодинг") NOT NAME:(продаж* OR менеджер OR маркетолог OR дизайнер '
+            'OR SMM OR копирайтер OR контент* OR ассистент OR помощник OR руководитель '
+            'OR директор OR бухгалтер OR рекрутер OR SEO OR преподаватель OR ментор '
+            'OR куратор OR Senior OR Lead OR Middle OR мидл OR миддл OR сеньор '
+            'OR тимлид OR ведущий OR старший OR архитектор OR Head)'
+        ),
     ),
     (
         "AI-разработчики, автоматизаторы и интеграторы",
-        ('NAME:(вайбкод* OR "AI-разработчик" OR "ИИ-разработчик" OR "AI-специалист" '
-        'OR "ИИ-специалист" OR "AI-инженер" OR "ИИ-инженер" OR "AI-автоматизатор" '
-        'OR "ИИ-автоматизатор" OR автоматизац* OR интеграц* OR внедрен*) '
-        'AND (Python OR API OR LLM OR Claude OR ChatGPT OR нейросети) '
-        'NOT NAME:(продаж* OR менеджер OR маркетолог OR тестировщик OR QA OR аналитик '
-        'OR ассистент OR помощник OR руководитель OR директор OR Senior OR Lead OR Middle)'),
+        (
+            '(NAME:(автоматиз* OR интегр* OR внедрен* OR мультиагент* OR вайбкод*) '
+            'OR (NAME:(AI OR ИИ) AND NAME:(разработчик OR программист OR специалист '
+            'OR инженер OR универсал* OR engineer))) AND (Python OR API OR LLM OR GPT '
+            'OR ChatGPT OR Claude OR n8n OR Make OR RAG OR MCP) NOT NAME:(продаж* '
+            'OR менеджер OR маркетолог OR QA OR тестировщик OR аналитик OR ассистент '
+            'OR помощник OR руководитель OR директор OR преподаватель OR 1С OR 1C '
+            'OR Битрикс* OR ML OR Senior OR Lead OR Middle OR мидл OR сеньор OR тимлид '
+            'OR ведущий OR старший OR архитектор)'
+        ),
     ),
     (
-        "ИИ-агенты, шлюзы и MCP на Python",
-        ('("ИИ-агенты" OR "AI-агенты" OR "AI агенты" OR "ИИ агенты" OR MCP) '
-        'AND Python NOT (PyTorch OR TensorFlow OR "Computer Vision") '
-        'NOT NAME:(Senior OR Lead OR Middle OR руководитель OR директор OR аналитик '
-        'OR менеджер OR ассистент)'),
+        "ИИ-агенты, шлюзы, RAG и MCP на Python",
+        (
+            '(MCP OR RAG OR мультиагент* OR agentic OR LangChain OR LangGraph '
+            'OR ((AI OR ИИ) AND агент*)) AND Python NOT (PyTorch OR TensorFlow '
+            'OR "Computer Vision" OR CUDA) NOT NAME:(Senior OR Lead OR Middle OR мидл '
+            'OR сеньор OR тимлид OR ведущий OR старший OR архитектор OR руководитель '
+            'OR директор OR аналитик OR менеджер OR продаж* OR маркетолог OR ассистент '
+            'OR помощник OR преподаватель OR ML OR "Data Scientist" OR QA OR тестировщик)'
+        ),
     ),
     (
         "Автоматизация рутины, таблиц и ботов",
-        ('(автоматизация OR "внутренних сервисов" OR "внутренние инструменты") '
-        'AND ("Google Sheets" OR "Google Таблицы" OR "Apps Script" OR n8n OR Make OR Telegram) '
-        'AND (Python OR AI OR ИИ OR нейросети OR ChatGPT OR Claude) '
-        'NOT NAME:(маркетолог OR продаж* OR таргетолог OR SMM OR закупщик OR логист '
-        'OR бухгалтер OR руководитель OR директор OR ассистент OR помощник OR Senior OR Middle)'),
+        (
+            '(автоматиз* OR "no-code" OR "low-code" OR ноукод) AND (n8n OR Make '
+            'OR Zapier OR "Google Sheets" OR "Apps Script" OR (Google AND таблиц*) '
+            'OR Telegram OR бот* OR "чат-бот") AND (Python OR AI OR ИИ OR LLM OR GPT '
+            'OR ChatGPT OR Claude OR нейросет*) NOT NAME:(менеджер OR маркетолог '
+            'OR продаж* OR таргетолог OR SMM OR SEO OR дизайнер OR копирайтер '
+            'OR аналитик OR рекрутер OR ассистент OR помощник OR руководитель '
+            'OR директор OR преподаватель OR 1С OR 1C OR Битрикс* OR Senior OR Lead '
+            'OR Middle OR мидл OR сеньор OR тимлид OR ведущий OR старший)'
+        ),
     ),
     (
         "Junior Python, стажёры, парсеры и боты",
-        ('NAME:(Python OR разработчик OR программист OR стажер OR стажёр OR junior OR младший) '
-        'AND (ChatGPT OR Claude OR LLM OR нейросети OR парсер* OR парсинг '
-        'OR "Telegram-бот" OR "телеграм-бот") '
-        'NOT NAME:(Senior OR Lead OR Middle OR тимлид OR архитектор OR преподаватель '
-        'OR автор OR ассистент OR помощник OR менеджер OR маркетолог OR SEO OR дизайнер '
-        'OR байер OR скаут OR 1С OR C# OR Java OR Flutter)'),
+        (
+            'NAME:(Python OR разработчик OR программист OR стажер OR junior OR младший '
+            'OR intern OR trainee) AND (GPT OR ChatGPT OR Claude OR LLM OR Cursor '
+            'OR нейросет* OR парс* OR бот* OR "чат-бот" OR aiogram OR telethon) '
+            'NOT NAME:(Senior OR Lead OR Middle OR мидл OR сеньор OR тимлид OR ведущий '
+            'OR старший OR преподаватель OR ментор OR ассистент OR менеджер '
+            'OR маркетолог OR продаж* OR SMM OR дизайнер OR 1С OR 1C OR "C#" OR "C++" '
+            'OR Java OR Flutter OR PHP OR Golang OR Kotlin OR Swift OR iOS OR Android '
+            'OR Frontend OR фронтенд OR React OR Unity OR Битрикс*)'
+        ),
     ),
     (
         "Junior QA / автотесты с Python и ИИ",
-        ('NAME:(QA OR тестировщик OR SDET OR "инженер по качеству" OR автотест*) '
-        'AND (Python OR AI OR ИИ OR LLM) '
-        'AND (Junior OR стажер OR стажёр OR младший OR "без опыта") '
-        'NOT NAME:(Senior OR Lead OR Middle)'),
+        (
+            'NAME:(QA OR AQA OR SDET OR тестиров* OR автотест* OR "инженер по качеству" '
+            'OR "Engineer in Test") AND (Python OR AI OR ИИ OR LLM OR ChatGPT OR Claude) '
+            'AND (Junior OR стажер OR младший OR intern OR trainee OR "без опыта" '
+            'OR начинающ*) NOT NAME:(Senior OR Lead OR Middle OR мидл OR сеньор '
+            'OR тимлид OR ведущий OR старший OR Java OR Kotlin OR "C#" OR Swift OR iOS '
+            'OR Android OR мобильн* OR 1С OR 1C OR преподаватель OR ментор)'
+        ),
     ),
     (
         "Чат-поддержка в IT без холодных звонков",
-        ('NAME:(поддержк* OR саппорт OR support) '
-        'AND ("чат" OR "чатах" OR "без звонков" OR "текстов*" OR ИИ OR AI OR вайбкод*) '
-        'NOT ("холодные звонки" OR "исходящие звонки" OR "продажи по телефону") '
-        'NOT NAME:(продаж* OR руководитель OR Senior)'),
+        (
+            'NAME:(поддержк* OR саппорт OR support OR helpdesk OR хелпдеск '
+            'OR "service desk") AND (чат* OR тикет* OR "без звонков" OR текстов* '
+            'OR ИИ OR AI OR вайбкод*) NOT ("холодные звонки" OR "холодных звонков" '
+            'OR "исходящие звонки" OR "исходящих звонков" OR "входящие звонки" '
+            'OR "прием звонков" OR "горячая линия" OR обзвон OR "колл-центр" '
+            'OR "call-центр" OR "продажи по телефону" OR вебкам OR onlyfans OR брачн*) '
+            'NOT NAME:(продаж* OR руководитель OR директор OR Senior OR Lead OR Middle '
+            'OR старший OR ведущий OR тимлид OR L2 OR L3 OR 1С OR 1C OR Битрикс*)'
+        ),
     ),
 ]
 
@@ -179,11 +212,11 @@ def build_hh_search_url(
 
 
 class HHQueryEditDialog(tk.Toplevel):
-    """Диалог создания или редактирования пользовательского запроса hh.ru."""
+    """Диалог создания или редактирования запроса hh.ru."""
 
     def __init__(self, parent: tk.Misc, *, title: str = "", query: str = "") -> None:
         super().__init__(parent)
-        self.title("Свой запрос hh.ru")
+        self.title("Запрос hh.ru")
         self.geometry("680x420")
         self.minsize(560, 340)
         self.transient(parent)
@@ -245,8 +278,8 @@ class HHSearchDialog(tk.Toplevel):
         self,
         parent: tk.Tk,
         *,
-        custom_queries: list[dict[str, str]] | None = None,
-        on_custom_queries_changed: Callable[[list[dict[str, str]]], None] | None = None,
+        queries: list[dict[str, str]] | None = None,
+        on_queries_changed: Callable[[list[dict[str, str]]], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.title("HH.ru Поиск — готовые и свои запросы")
@@ -254,12 +287,12 @@ class HHSearchDialog(tk.Toplevel):
         self.minsize(820, 560)
         self.transient(parent)
 
-        self.on_custom_queries_changed = on_custom_queries_changed
-        self.custom_queries: list[dict[str, str]] = normalize_hh_custom_queries(
-            custom_queries or []
-        )
-        self.queries: list[tuple[str, str]] = list(HH_DEFAULT_QUERIES) + [
-            (item["title"], item["query"]) for item in self.custom_queries
+        self.on_queries_changed = on_queries_changed
+        if queries is None:
+            queries = merge_hh_queries(HH_DEFAULT_QUERIES, None)
+        self.query_items: list[dict[str, str]] = normalize_hh_custom_queries(queries)
+        self.queries: list[tuple[str, str]] = [
+            (item["title"], item["query"]) for item in self.query_items
         ]
         self.checked: list[bool] = [True] * len(self.queries)
         self.queue_pos: int = 0
@@ -366,18 +399,18 @@ class HHSearchDialog(tk.Toplevel):
 
         manage = ttk.Frame(wrap)
         manage.pack(fill=tk.X, pady=(0, 8))
-        ttk.Button(
-            manage, text="➕ Добавить свой запрос", command=self._add_custom
-        ).pack(side=tk.LEFT)
-        ttk.Button(manage, text="✏ Изменить", command=self._edit_custom).pack(
+        ttk.Button(manage, text="➕ Добавить запрос", command=self._add_query).pack(
+            side=tk.LEFT
+        )
+        ttk.Button(manage, text="✏ Изменить", command=self._edit_query).pack(
             side=tk.LEFT, padx=(6, 0)
         )
-        ttk.Button(manage, text="🗑 Удалить", command=self._delete_custom).pack(
+        ttk.Button(manage, text="🗑 Удалить", command=self._delete_query).pack(
             side=tk.LEFT, padx=(6, 0)
         )
         ttk.Label(
             manage,
-            text="Встроенные запросы редактировать нельзя — добавьте свой.",
+            text="Любой запрос можно изменить или удалить — список сохраняется в настройках.",
             foreground="gray",
         ).pack(side=tk.RIGHT)
 
@@ -455,29 +488,33 @@ class HHSearchDialog(tk.Toplevel):
         self.tree.item(str(idx), values=(mark, idx + 1, title, query))
 
     def _refresh_preview(self) -> None:
-        if not self.queries:
-            return
-        idx = self._selected_idx()
-        title, query = self.queries[idx]
-        url = self._build_url_for(query)
         self.preview_txt.configure(state=tk.NORMAL)
         self.preview_txt.delete("1.0", tk.END)
-        self.preview_txt.insert("1.0", f"[{idx + 1}] {title}\nЗапрос: {query}\nURL: {url}")
+        if self.queries:
+            idx = self._selected_idx()
+            title, query = self.queries[idx]
+            url = self._build_url_for(query)
+            self.preview_txt.insert(
+                "1.0", f"[{idx + 1}] {title}\nЗапрос: {query}\nURL: {url}"
+            )
         self.preview_txt.configure(state=tk.DISABLED)
 
     def _update_next_button(self) -> None:
         enabled = [i for i, flag in enumerate(self.checked) if flag]
-        next_idx = enabled[self.queue_pos % len(enabled)] if enabled else 0
+        if not enabled:
+            self.btn_next.config(text="➡ Открыть следующий")
+            return
+        next_idx = enabled[self.queue_pos % len(enabled)]
         self.btn_next.config(
             text=f"➡ Открыть следующий ({next_idx + 1}/{len(self.queries)})"
         )
 
-    def _notify_custom_changed(self) -> None:
-        if self.on_custom_queries_changed is None:
+    def _notify_queries_changed(self) -> None:
+        if self.on_queries_changed is None:
             return
-        self.on_custom_queries_changed([dict(item) for item in self.custom_queries])
+        self.on_queries_changed([dict(item) for item in self.query_items])
 
-    def _add_custom(self) -> None:
+    def _add_query(self) -> None:
         dialog = HHQueryEditDialog(self)
         if not dialog.result:
             return
@@ -488,24 +525,18 @@ class HHSearchDialog(tk.Toplevel):
             )
             return
         if not title:
-            title = f"Мой запрос {len(self.custom_queries) + 1}"
-        self.custom_queries.append({"title": title, "query": query})
+            title = f"Мой запрос {len(self.query_items) + 1}"
+        self.query_items.append({"title": title, "query": query})
         self.queries.append((title, query))
         self.checked.append(True)
-        self._notify_custom_changed()
+        self._notify_queries_changed()
         self._rebuild_tree(select_idx=len(self.queries) - 1)
 
-    def _edit_custom(self) -> None:
-        idx = self._selected_idx()
-        if idx < len(HH_DEFAULT_QUERIES):
-            messagebox.showinfo(
-                "Встроенный запрос",
-                "Встроенный запрос нельзя изменить. Добавьте свой запрос.",
-                parent=self,
-            )
+    def _edit_query(self) -> None:
+        if not self.queries:
             return
-        custom_idx = idx - len(HH_DEFAULT_QUERIES)
-        item = self.custom_queries[custom_idx]
+        idx = self._selected_idx()
+        item = self.query_items[idx]
         dialog = HHQueryEditDialog(self, title=item["title"], query=item["query"])
         if not dialog.result:
             return
@@ -520,38 +551,36 @@ class HHSearchDialog(tk.Toplevel):
             return
         if not title:
             title = item["title"]
-        self.custom_queries[custom_idx] = {"title": title, "query": query}
+        self.query_items[idx] = {"title": title, "query": query}
         self.queries[idx] = (title, query)
-        self._notify_custom_changed()
+        self._notify_queries_changed()
         self._rebuild_tree(select_idx=idx)
 
-    def _delete_custom(self) -> None:
-        idx = self._selected_idx()
-        if idx < len(HH_DEFAULT_QUERIES):
-            messagebox.showinfo(
-                "Встроенный запрос",
-                "Встроенный запрос нельзя удалить. Удалить можно только свои запросы.",
-                parent=self,
-            )
+    def _delete_query(self) -> None:
+        if not self.queries:
             return
+        idx = self._selected_idx()
         title, _query = self.queries[idx]
         if not messagebox.askyesno(
             "Удалить запрос", f"Удалить «{title}» из списка?", parent=self
         ):
             return
-        custom_idx = idx - len(HH_DEFAULT_QUERIES)
-        del self.custom_queries[custom_idx]
+        del self.query_items[idx]
         del self.queries[idx]
         del self.checked[idx]
-        self._notify_custom_changed()
+        self._notify_queries_changed()
         self._rebuild_tree(select_idx=min(idx, len(self.queries) - 1))
 
     def _open_selected(self) -> None:
+        if not self.queries:
+            return
         idx = self._selected_idx()
         _, query = self.queries[idx]
         webbrowser.open_new_tab(self._build_url_for(query))
 
     def _open_next(self) -> None:
+        if not self.queries:
+            return
         enabled = [i for i, flag in enumerate(self.checked) if flag]
         if not enabled:
             enabled = list(range(len(self.queries)))
@@ -580,11 +609,15 @@ class HHSearchDialog(tk.Toplevel):
             self.after(i * 350, lambda u=url: webbrowser.open_new_tab(u))
 
     def _copy_query(self) -> None:
+        if not self.queries:
+            return
         idx = self._selected_idx()
         self.clipboard_clear()
         self.clipboard_append(self.queries[idx][1])
 
     def _copy_url(self) -> None:
+        if not self.queries:
+            return
         idx = self._selected_idx()
         self.clipboard_clear()
         self.clipboard_append(self._build_url_for(self.queries[idx][1]))
@@ -1313,7 +1346,9 @@ class JobRadarApp:
         self.seen_keys: set[str] = set()
         self.starred_keys: set[str] = set()
         self.hidden_keys: set[str] = set()
-        self.hh_custom_queries: list[dict[str, str]] = []
+        self.hh_queries: list[dict[str, str]] = merge_hh_queries(
+            HH_DEFAULT_QUERIES, None
+        )
         self.run_counter: int = 0
 
         self._build_ui()
@@ -1830,8 +1865,10 @@ class JobRadarApp:
                 self.seen_keys = set(s.get("seen_keys", []))
                 self.starred_keys = set(s.get("starred_keys", []))
                 self.hidden_keys = set(s.get("hidden_keys", []))
-                self.hh_custom_queries = normalize_hh_custom_queries(
-                    s.get("hh_custom_queries", [])
+                self.hh_queries = merge_hh_queries(
+                    HH_DEFAULT_QUERIES,
+                    s.get("hh_queries"),
+                    s.get("hh_custom_queries", []),
                 )
                 try:
                     self.run_counter = max(0, int(s.get("run_counter", 0) or 0))
@@ -1861,7 +1898,7 @@ class JobRadarApp:
             "seen_keys": list(self.seen_keys)[-6000:],
             "starred_keys": list(self.starred_keys),
             "hidden_keys": list(self.hidden_keys)[-3000:],
-            "hh_custom_queries": self.hh_custom_queries,
+            "hh_queries": self.hh_queries,
             "run_counter": self.run_counter,
         }
         try:
@@ -1969,12 +2006,12 @@ class JobRadarApp:
     def open_hh_search(self) -> None:
         HHSearchDialog(
             self.root,
-            custom_queries=self.hh_custom_queries,
-            on_custom_queries_changed=self._set_hh_custom_queries,
+            queries=self.hh_queries,
+            on_queries_changed=self._set_hh_queries,
         )
 
-    def _set_hh_custom_queries(self, queries: list[dict[str, str]]) -> None:
-        self.hh_custom_queries = normalize_hh_custom_queries(queries)
+    def _set_hh_queries(self, queries: list[dict[str, str]]) -> None:
+        self.hh_queries = normalize_hh_custom_queries(queries)
         self._save_settings()
 
     def open_auth_dialog(self) -> None:

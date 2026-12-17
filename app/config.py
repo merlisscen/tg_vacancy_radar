@@ -432,3 +432,24 @@ def normalize_hh_custom_queries(raw: object, *, limit: int = 100) -> list[dict[s
         queries.append({"title": title, "query": query})
         seen.add(query)
     return queries
+
+
+def merge_hh_queries(
+    default_queries: list[tuple[str, str]],
+    saved_queries: object,
+    legacy_custom_queries: object = None,
+    *,
+    limit: int = 100,
+) -> list[dict[str, str]]:
+    """Собирает полный список HH-запросов с миграцией старого формата.
+
+    Если в настройках уже есть сохранённый полный список (`hh_queries`),
+    используется он. Иначе берутся встроенные запросы плюс пользовательские
+    из старого ключа `hh_custom_queries`.
+    """
+    if isinstance(saved_queries, list):
+        return normalize_hh_custom_queries(saved_queries, limit=limit)
+
+    merged = [{"title": title, "query": query} for title, query in default_queries]
+    merged.extend(normalize_hh_custom_queries(legacy_custom_queries, limit=limit))
+    return normalize_hh_custom_queries(merged, limit=limit)

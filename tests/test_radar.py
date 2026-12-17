@@ -8,7 +8,11 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-from app.config import normalize_hh_custom_queries, read_env_dict
+from app.config import (
+    merge_hh_queries,
+    normalize_hh_custom_queries,
+    read_env_dict,
+)
 from app.filtering import (
     FilterParams,
     calc_fit_score,
@@ -361,6 +365,33 @@ class TestTgVacancyRadar(unittest.TestCase):
         )
         self.assertEqual(normalize_hh_custom_queries(None), [])
         self.assertEqual(normalize_hh_custom_queries("строка"), [])
+
+    def test_merge_hh_queries(self) -> None:
+        defaults = [("Встроенный", "NAME:(Python)")]
+        self.assertEqual(
+            merge_hh_queries(defaults, [{"title": "Свой", "query": "LLM"}]),
+            [{"title": "Свой", "query": "LLM"}],
+        )
+        self.assertEqual(
+            merge_hh_queries(
+                defaults,
+                None,
+                [{"title": "Старый", "query": "LLM"}],
+            ),
+            [
+                {"title": "Встроенный", "query": "NAME:(Python)"},
+                {"title": "Старый", "query": "LLM"},
+            ],
+        )
+        self.assertEqual(
+            merge_hh_queries(
+                defaults,
+                None,
+                [{"title": "Дубль", "query": "NAME:(Python)"}],
+            ),
+            [{"title": "Встроенный", "query": "NAME:(Python)"}],
+        )
+        self.assertEqual(merge_hh_queries(defaults, [], []), [])
 
 
 if __name__ == "__main__":
