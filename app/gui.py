@@ -183,6 +183,15 @@ HH_DEFAULT_QUERIES: list[tuple[str, str]] = [
             'OR старший OR ведущий OR тимлид OR L2 OR L3 OR 1С OR 1C OR Битрикс*)'
         ),
     ),
+    (
+        "Product Builder / AI Product (вайбкодинг и ИИ)",
+        (
+            '("vibe coding" OR вайбкод* OR vibecod* OR "Claude Code" OR Cursor '
+            'OR Lovable OR Replit) AND NAME:("Product Builder" OR "Product Manager" '
+            'OR продакт* OR "AI Product") NOT NAME:(Senior OR Lead OR Middle OR мидл '
+            'OR сеньор OR руководитель OR директор OR Head OR аналитик)'
+        ),
+    ),
 ]
 
 
@@ -1490,7 +1499,7 @@ class JobRadarApp:
 
         ttk.Button(
             act_box,
-            text="🔎 HH.ru Поиск (автофильтры + 7 запросов)",
+            text="🔎 HH.ru Поиск",
             command=self.open_hh_search,
         ).pack(fill=tk.X, pady=(5, 0))
 
